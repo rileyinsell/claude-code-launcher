@@ -80,8 +80,9 @@ The ✎ button on tiles/pills opens a launch dialog with these fields:
   user-invoke-only (`disable-model-invocation`), so it MUST be a slash command at position 0;
   the CLAUDE.md / handoff / simple-com lead-ins ride inside as its arguments. With loop on it
   becomes `/loop <N>m /egm:egm-brainstorm ...`. Claude only (disabled for Codex). Needs the
-  `egm@egm` plugin enabled for the account: on for `claude`, NOT enabled for `claudeba`
-  (`~/.claude-ba/settings.json`) as of 2026-12-02. For tier-3 (oversize) prompts, `Launch()`
+  `egm@egm` plugin enabled for the account: on for `claude`, and installed for `claudeba`
+  (`~/.claude-ba`) on 2026-12-02 after a BA project (mtw-vox) got "Unknown command". Each account
+  has its OWN plugin install; a new account needs `$env:CLAUDE_CONFIG_DIR=<dir>; claude plugin install egm@egm`. For tier-3 (oversize) prompts, `Launch()`
   keeps the leading `/loop Nm` and `/egm:egm-brainstorm` on the command line and only moves the
   body to the file, so the skill still starts.
 - **Prompt (multiline)** — empty falls back to the project's default prompt,

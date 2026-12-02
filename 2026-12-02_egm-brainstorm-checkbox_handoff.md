@@ -30,3 +30,16 @@ Elephant Goldfish Model brainstorm skill (`/egm:egm-brainstorm <prompt>`).
 
 ## Suggested next prompt
 "Enable the egm plugin for the claudeba account and confirm the brainstorm checkbox works on mixotrophic."
+
+## Follow-up (same day): "Unknown command: /egm:egm-brainstorm" in mtw-vox
+
+- **What happened:** the checkbox worked as built, but mtw-vox launches on the second account
+  (`claudeba`, per `accounts.txt`), and that account had the egm marketplace registered but the
+  plugin was never installed, so Claude did not know the slash command.
+- **Fix:** installed the plugin for the BA account:
+  `$env:CLAUDE_CONFIG_DIR="$env:USERPROFILE\.claude-ba"; claude plugin install egm@egm --scope user`
+  (installed v0.2.0, enabled; `egm-brainstorm` skill present). No code change needed.
+- **Docs:** CLAUDE.md egm note updated (both accounts now have it; each account installs separately).
+- **Blocked:** nothing. Riley needs to relaunch the mtw-vox tile (the open session started before the install).
+- **Suggested next prompt:** none needed; optional idea - grey out the brainstorm checkbox when the
+  tile's account lacks the plugin.

@@ -9,6 +9,7 @@ using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
@@ -30,6 +31,8 @@ class AppEntry
 // Handoff prepends a "use the last available handoff" lead-in (after CLAUDE.md).
 // ApproveDeployPr prepends instructions to approve and deploy the supplied PR URL.
 // SimpleComm prepends an "always report clearly and simply, like to an executive" rule.
+// EgmBrainstorm starts the session in the Elephant Goldfish Model brainstorm skill
+// (`/egm:egm-brainstorm <prompt>`), Claude only.
 class LaunchOptions
 {
     public string Prompt = "", Provider = "Claude", Model = "", TabTitle = "";
@@ -38,6 +41,7 @@ class LaunchOptions
     public bool Handoff;
     public bool ApproveDeployPr;
     public bool SimpleComm;
+    public bool EgmBrainstorm;
     public int LoopMinutes;
 }
 
@@ -1189,6 +1193,12 @@ class LauncherForm : Form
         if (opts.ReadClaudeMd
             && prompt.IndexOf("CLAUDE.md", StringComparison.OrdinalIgnoreCase) < 0)
             prompt = "Read CLAUDE.md first. " + prompt;
+        // Elephant Goldfish brainstorm: the skill is user-invoke-only
+        // (disable-model-invocation), so it must be a real slash command at
+        // position 0 with everything else as its arguments. /loop still goes in
+        // front: `/loop 5m /egm:egm-brainstorm ...` loops the slash command.
+        if (opts.EgmBrainstorm && opts.Provider == "Claude")
+            prompt = EgmBrainstormCmd + " " + prompt;
         if (opts.LoopMinutes > 0)
             prompt = "/loop " + opts.LoopMinutes + "m " + prompt;
 
@@ -1199,6 +1209,9 @@ class LauncherForm : Form
     }
 
     static readonly string[] ProviderLabels = { "Claude", "Codex" };
+
+    // Slash command for the Elephant Goldfish Model brainstorm skill (egm plugin).
+    const string EgmBrainstormCmd = "/egm:egm-brainstorm";
 
     // Claude model choices offered in the launch dialog. Labels are what's shown;
     // ids are passed to `claude --model`. Empty id = no flag (CLI default).
@@ -1379,6 +1392,14 @@ class LauncherForm : Form
                 ForeColor = fieldFore, BackColor = Color.Transparent,
                 Font = new Font("Segoe UI", 9.5F), Cursor = Cursors.Hand };
 
+            // Elephant Goldfish Model brainstorm - starts the session inside the
+            // /egm:egm-brainstorm skill with the prompt as its idea. Claude only.
+            var egmCheck = new CheckBox {
+                Text = "Elephant Goldfish brainstorm", AutoSize = true, Checked = false,
+                Location = new Point(24, 168),
+                ForeColor = ColorTranslator.FromHtml("#F0ABFC"), BackColor = Color.Transparent,
+                Font = new Font("Segoe UI", 9.5F), Cursor = Cursors.Hand };
+
             var prUrlLabel = SectionLabel("PR URL", 24, 202);
             prUrlLabel.Visible = false;
             var prUrlBox = new TextBox {
@@ -1407,6 +1428,7 @@ class LauncherForm : Form
                 loopCheck.Enabled = !codex;
                 loopBox.Enabled = !codex && loopCheck.Checked;
                 minLabel.Enabled = !codex;
+                egmCheck.Enabled = !codex;
             };
             providerBox.SelectedIndexChanged += (s, e) => refreshModels();
             refreshModels();
@@ -1452,6 +1474,7 @@ class LauncherForm : Form
             dlg.Controls.Add(simpleCheck);
             dlg.Controls.Add(handoffCheck);
             dlg.Controls.Add(approveDeployCheck);
+            dlg.Controls.Add(egmCheck);
             dlg.Controls.Add(prUrlLabel);
             dlg.Controls.Add(prUrlBox);
             dlg.Controls.Add(promptLabel);
@@ -1478,6 +1501,7 @@ class LauncherForm : Form
                 Handoff = handoffCheck.Checked,
                 ApproveDeployPr = approveDeployCheck.Checked,
                 SimpleComm = simpleCheck.Checked,
+                EgmBrainstorm = !pickedCodex && egmCheck.Checked,
                 LoopMinutes = !pickedCodex && loopCheck.Checked ? (int)loopBox.Value : 0 };
         }
     }
@@ -1591,10 +1615,15 @@ class LauncherForm : Form
         {
             try
             {
+                // Keep leading slash commands (/loop Nm, /egm:egm-brainstorm) on the
+                // command line so claude still parses them; only the body goes to file.
+                var lead = Regex.Match(raw, @"^(/loop \d+m )?(" + Regex.Escape(EgmBrainstormCmd) + " )?");
+                string slashLead = lead.Value;
+                string body = raw.Substring(slashLead.Length);
                 string pf = Path.Combine(a.Path,
                     ".devlauncher-prompt-" + Guid.NewGuid().ToString("N") + ".md");
-                File.WriteAllText(pf, raw, new UTF8Encoding(false));
-                string note = "Your initial prompt was too long to pass on the command "
+                File.WriteAllText(pf, body, new UTF8Encoding(false));
+                string note = slashLead + "Your initial prompt was too long to pass on the command "
                     + "line, so it was saved next to you. Read the file '"
                     + Path.GetFileName(pf) + "' in the current directory in full — its "
                     + "contents are your instructions for this session — then follow them "

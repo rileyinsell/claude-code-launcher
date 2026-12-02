@@ -74,11 +74,21 @@ The ✎ button on tiles/pills opens a launch dialog with these fields:
 - **Approve and Deploy PR (checkbox, default OFF)** — reveals a PR URL field and
   prepends an instruction to approve that pull request, deploy it end to end,
   and verify the deployment succeeds.
+- **Elephant Goldfish brainstorm (checkbox, default OFF)** - starts the session inside the
+  Elephant Goldfish Model brainstorm skill (egm plugin) by sending
+  `/egm:egm-brainstorm <everything else>` as the opening message. The skill is
+  user-invoke-only (`disable-model-invocation`), so it MUST be a slash command at position 0;
+  the CLAUDE.md / handoff / simple-com lead-ins ride inside as its arguments. With loop on it
+  becomes `/loop <N>m /egm:egm-brainstorm ...`. Claude only (disabled for Codex). Needs the
+  `egm@egm` plugin enabled for the account: on for `claude`, NOT enabled for `claudeba`
+  (`~/.claude-ba/settings.json`) as of 2026-12-02. For tier-3 (oversize) prompts, `Launch()`
+  keeps the leading `/loop Nm` and `/egm:egm-brainstorm` on the command line and only moves the
+  body to the file, so the skill still starts.
 - **Prompt (multiline)** — empty falls back to the project's default prompt,
   so the dialog can be used just to pick a model or rename the tab.
 
 Prompt composition order matters and is fixed in `LaunchWithPrompt()`:
-`/loop <N>m Read CLAUDE.md first. Use the last available handoff… <Simple-com rule> <Fable rule> <prompt>` —
+`/loop <N>m /egm:egm-brainstorm Read CLAUDE.md first. Use the last available handoff… <Simple-com rule> <Fable rule> <prompt>` —
 claude only parses a slash command at position 0, so `/loop` must come first and
 the CLAUDE.md + handoff + simple-com instructions ride *inside* the looped prompt
 (loop being on can't break it). The prepends are applied in reverse of display

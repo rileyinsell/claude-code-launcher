@@ -2239,6 +2239,12 @@ class SecretGrabberForm : Form
     // `az login` as a principal with the Key Vault Secrets User/Officer role.
     // Name comes from .env (KEYVAULT_NAME); the literal is only a fallback.
     static readonly string VaultName = Env.Get("KEYVAULT_NAME", "ins-prod-lg-kv-usw");
+    // Pin every vault call to the vault's own subscription (KEYVAULT_SUBSCRIPTION_ID, else
+    // AZURE_SUBSCRIPTION_ID) so the default az account (e.g. a different tenant) can't
+    // cause AKV10032 Unauthorized. GUID-validated before it goes on the cmd.exe line.
+    static readonly string VaultSub = Env.Get("KEYVAULT_SUBSCRIPTION_ID", Env.Get("AZURE_SUBSCRIPTION_ID", ""));
+    static readonly string VaultArgs = "--vault-name " + VaultName
+        + (System.Text.RegularExpressions.Regex.IsMatch(VaultSub, "^[0-9a-fA-F-]{36}$") ? " --subscription " + VaultSub : "");
 
     TextBox nameBox, valueBox;
     Button getBtn, setBtn, revealBtn, copyBtn, listBtn;
@@ -2520,7 +2526,7 @@ class SecretGrabberForm : Form
         SetStatus("Listing secret names in " + VaultName + " …",
             ColorTranslator.FromHtml("#38BDF8"));
 
-        string args = "/c az keyvault secret list --vault-name " + VaultName
+        string args = "/c az keyvault secret list " + VaultArgs
                     + " --query \"[].name\" -o tsv";
 
         var t = new System.Threading.Thread(() =>
@@ -2636,7 +2642,7 @@ class SecretGrabberForm : Form
         SetStatus("Fetching " + name + " from " + VaultName + " …",
             ColorTranslator.FromHtml("#38BDF8"));
 
-        string args = "/c az keyvault secret show --vault-name " + VaultName
+        string args = "/c az keyvault secret show " + VaultArgs
                     + " --name " + name + " --query value -o tsv";
 
         var t = new System.Threading.Thread(() =>
@@ -2755,7 +2761,7 @@ class SecretGrabberForm : Form
             return;
         }
 
-        string args = "/c az keyvault secret set --vault-name " + VaultName
+        string args = "/c az keyvault secret set " + VaultArgs
                     + " --name " + name + " --file \"" + tmp
                     + "\" --encoding utf-8 --query id -o tsv";
 
@@ -2898,7 +2904,7 @@ class SecretGrabberForm : Form
 
             // 1. The cached name list can be stale, so ask the vault directly
             //    whether the name is taken before writing anything.
-            if (!RunAz("/c az keyvault secret show --vault-name " + VaultName
+            if (!RunAz("/c az keyvault secret show " + VaultArgs
                     + " --name " + name + " --query id -o tsv", 60000, out outp, out err, out code))
                 result = "Timed out after 60s checking the vault. Is az installed and logged in?";
             else if (code == 0)
@@ -2916,7 +2922,7 @@ class SecretGrabberForm : Form
                 try
                 {
                     File.WriteAllText(tmp, value, new UTF8Encoding(false));
-                    wrote = RunAz("/c az keyvault secret set --vault-name " + VaultName
+                    wrote = RunAz("/c az keyvault secret set " + VaultArgs
                         + " --name " + name + " --file \"" + tmp
                         + "\" --encoding utf-8 --query id -o tsv", 60000, out outp, out err, out code);
                 }
@@ -2929,7 +2935,7 @@ class SecretGrabberForm : Form
                     result = "Add failed: " + ((err ?? "").Trim().Length > 0
                         ? (err ?? "").Trim() : "exit " + code);
                 // 3. Verify: read it back and compare to exactly what was typed.
-                else if (!RunAz("/c az keyvault secret show --vault-name " + VaultName
+                else if (!RunAz("/c az keyvault secret show " + VaultArgs
                         + " --name " + name + " --query value -o tsv", 60000, out outp, out err, out code))
                     result = "Added, but timed out verifying. GET it to confirm.";
                 else if (code != 0)

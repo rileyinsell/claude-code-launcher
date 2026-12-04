@@ -10,15 +10,14 @@ Riley got "Unauthorized" adding a secret with the Token Manager (key button).
 - Same command with `--subscription "Ins Production Environment"` lists 1874 secret names fine.
 - Riley (rcohen@insellerate.com) holds **Key Vault Secrets Officer** on `ins-prod-lg-kv-usw`, so add/set will work on the right account.
 
-## What changed
-Nothing in code. No commits. (This file only.)
-
-## Options
-1. Quick: `az account set --subscription "Ins Production Environment"` (but flips the default for MTW work too).
-2. Durable: have Token Manager pass `--subscription <AZURE_SUBSCRIPTION_ID>` (already in `.env`) on every keyvault call, so it ignores whichever account is default.
+## What changed (follow-up, same day: option 2 chosen)
+- `DevLauncher.cs`: new `VaultSub` / `VaultArgs`; all 6 `az keyvault secret` calls (list, show, set, ADD's check/set/read-back) now pass `--subscription <id>` from `KEYVAULT_SUBSCRIPTION_ID` (else `AZURE_SUBSCRIPTION_ID`), GUID-validated.
+- Exe rebuilt; CLAUDE.md Token manager section documents it.
+- Verified with Modern Tech Wizards still the default az account: LIST returned 1874 names, GET of a known secret succeeded. (A reflection test can't see `.env` because `Env` reads it next to `Application.ExecutablePath`, i.e. the host process; tested the exact command form instead.)
+- ADD/SET not exercised end to end (would write to prod); Riley holds Secrets Officer, so it should succeed.
 
 ## Blocked on
-Riley's pick between option 1 and 2.
+Nothing.
 
 ## Suggested next prompt
-"Make the Token Manager always use the Insellerate subscription from .env, rebuild, and verify a GET works while MTW is the default az account."
+"Open the Token Manager and confirm my new secret added with a green Verified."

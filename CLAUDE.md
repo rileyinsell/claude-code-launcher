@@ -198,7 +198,7 @@ by type — Standard cyan, Consumption amber. Items are `LaItem` objects (name +
 Gold 🔑 button in the header, right of the 🧩 launcher. Opens `SecretGrabberForm`
 (window titled **Token Manager**) — GET a secret from the production Key Vault
 **and** SET a new value back into it, both via the `az` CLI on a background thread.
-Vault name from `.env` (`KEYVAULT_NAME`). Requires an interactive `az login` with
+Vault name from `.env` (`KEYVAULT_NAME`). Every vault call also passes `--subscription` (`KEYVAULT_SUBSCRIPTION_ID`, else `AZURE_SUBSCRIPTION_ID`, GUID-checked; built once as `VaultArgs`), so it always uses the Insellerate login even when another `az` account (e.g. Modern Tech Wizards) is the default. Without it the vault answers `(Unauthorized) AKV10032: Invalid issuer` (wrong tenant, not missing rights; 2026-12-04). Requires an interactive `az login` with
 Key Vault Secrets access (Secrets User for GET, Secrets Officer for SET).
 
 - **Searchable secret list.** The SECRET NAME box doubles as a search box: typing

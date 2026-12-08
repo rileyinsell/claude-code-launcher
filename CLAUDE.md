@@ -52,9 +52,11 @@ The ✎ button on tiles/pills opens a launch dialog with these fields:
 - **Model dropdown** — Default / Opus 5.5 / Opus 5 / Opus 4.8 / Fable 5.1 / Fable 5 / Sonnet 5 / Haiku 4.5.
   Non-default picks add `--model <id>` to the claude command (ids in the
   `ClaudeModelIds` array in `DevLauncher.cs` — update there when models change).
-  When Codex is selected, the dropdown switches to Astra / 5.6 Sol / 5.6 Terra /
-  5.6 Luna / 5.3 Codex Spark / 5.5, passed as `codex -m <id>`.
-  Astra prepends an orchestration rule like Fable, but for Codex sub-agents.
+  When Codex is selected, the dropdown offers 6.2 Astra / 6.2 Sol / 6.1 Terra /
+  6.1 Sol / 6 Astra / 6 Sol / 6 Luna / 5.6 Luna, plus retained legacy picks
+  5.6 Sol / 5.6 Terra / 5.3 Codex Spark / 5.5, passed as `codex -m <id>`.
+  Current models were checked against `codex debug models` on 2026-12-08.
+  Both Astra versions prepend an orchestration rule like Fable, but for Codex sub-agents.
 - **Tab name (optional)** — overrides the terminal tab/window title for this
   launch only; empty = project name (current behavior).
 - **Loop every N min (checkbox + numeric)** — wraps the final prompt as

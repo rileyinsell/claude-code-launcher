@@ -1174,7 +1174,8 @@ class LauncherForm : Form
         if (opts.Provider == "Claude"
             && (opts.Model == "claude-fable-5" || opts.Model == "claude-fable-5-1"))
             prompt = FableOrchestratorPreamble + prompt;
-        if (opts.Provider == "Codex" && opts.Model == "gpt-6-astra")
+        if (opts.Provider == "Codex"
+            && (opts.Model == "gpt-6.2-astra" || opts.Model == "gpt-6-astra"))
             prompt = AstraOrchestratorPreamble + prompt;
         // Executive-style communication rule. Sits after CLAUDE.md/handoff and
         // before the Fable rule in the final text (prepended here, before those).
@@ -1220,12 +1221,14 @@ class LauncherForm : Form
     static readonly string[] ClaudeModelIds = {
         "", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-fable-5-1", "claude-fable-5", "claude-sonnet-5", "claude-haiku-4-5" };
 
-    // Codex model choices verified against Codex CLI 0.153.2 (`codex debug models`)
-    // and current OpenAI Codex docs. ids are passed to `codex -m`.
+    // Codex model choices checked against `codex debug models` on 2026-12-08.
+    // Includes current visible models and retained legacy picks. ids go to `codex -m`.
     static readonly string[] CodexModelLabels = {
-        "Astra", "5.6 Sol", "5.6 Terra", "5.6 Luna", "5.3 Codex Spark", "5.5" };
+        "6.2 Astra", "6.2 Sol", "6.1 Terra", "6.1 Sol", "6 Astra", "6 Sol", "6 Luna",
+        "5.6 Sol", "5.6 Terra", "5.6 Luna", "5.3 Codex Spark", "5.5" };
     static readonly string[] CodexModelIds = {
-        "gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.3-codex-spark", "gpt-5.5" };
+        "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna",
+        "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.3-codex-spark", "gpt-5.5" };
 
     // Prepended to the prompt when Fable is the selected model (see LaunchWithPrompt).
     // Fable runs as orchestrator/planner/reviewer and delegates real work to Opus.

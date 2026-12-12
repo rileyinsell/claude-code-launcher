@@ -10,17 +10,9 @@ a prompt telling it to auto-start the app. The launch dialog can also start Code
 | `DevLauncher.exe` | The app. A standalone .NET WinForms exe — **the window belongs to this exe** (this is why it pins to the taskbar correctly). Built from `DevLauncher.cs`. |
 | `DevLauncher.cs` | Source for the exe. UI + tile launch logic. Also two helper modes: `--send-ctrl-c <pid>` (Stop button) and `--open-session ...` (scripted session requests, see below). |
 | `apps.txt` | **Prompt overrides only** (no longer the tile list). Every folder under `C:\Dev` gets a tile automatically; an entry here (matched by path) overrides that tile's display name and initial prompt. Folders without an entry use the folder name + a generic default prompt. |
-| `recent.txt` | Auto-written on every launch (`name|ticks` per line). No longer drives startup ordering (tiles sort by folder modified date); a launch still moves its tile to the front for the current session. Safe to delete. |
-| `favorites.txt` | Starred folder paths, one per line. Written when a tile's ★ button is toggled. Starred projects show as pills in a favorites bar under the header, ordered by folder modified date. Safe to delete (nothing starred). |
-| `view.txt` | Grid view mode: `tiles` or `rows`. Written by the ▦/☰ toggle in the header. Safe to delete (defaults to tiles). |
-| `accounts.txt` | **Per-project Claude account/CLI override.** `folderPath\|cliCommand` per line (e.g. `C:\Dev\mixotrophic\|claudeba`). Written when a tile's account toggle (the **A**/**BA** button) is flipped. A project with no entry launches `claude` — except the legacy names `mixotrophic`/`rileys-orchestrator`, which default to `claudeba` until an explicit entry overrides them. Safe to delete (everything reverts to those defaults). |
-| `.env` | **Local config & secrets — git-ignored.** `KEY=VALUE` lines read by the `Env` class (`.env` next to the exe, loaded once, lazily). Holds the Logic Apps repo path + Azure ids (subscription/resource group/site/location), the Key Vault name, and the Databricks workspace host + token (`DATABRICKS_HOST`, `DATABRICKS_TOKEN`) for the 🧱 Secrets browser. Missing file/key falls back to a literal in code, so the app still runs without it. Copy `.env.example` → `.env` and fill in. |
+| `%APPDATA%\DevLauncher\` | **Per-user settings and caches, outside the repo** (see "Where settings live"): `accounts.txt`, `favorites.txt`, `recent.txt`, `view.txt`, the model lists, and the Logic Apps / Token Manager / Databricks caches and audit log. |
+| `.env` | **Local config & secrets — git-ignored, stays next to the exe.** `KEY=VALUE` lines read by the `Env` class (`.env` next to the exe, loaded once, lazily). Holds the Logic Apps repo path + Azure ids (subscription/resource group/site/location), the Key Vault name, and the Databricks workspace host + token (`DATABRICKS_HOST`, `DATABRICKS_TOKEN`) for the 🧱 Secrets browser. Missing file/key falls back to a literal in code, so the app still runs without it. Copy `.env.example` → `.env` and fill in. |
 | `.env.example` | Committed template for `.env` with placeholder values. |
-| `logic-apps.txt` | **Git-ignored cache** for the 🧩 Logic Apps launcher: one **Standard** workflow name per line. Written by the ↻ REPULL button (and auto-created on first open if absent) so the repo isn't rescanned every time. Re-sorted case-insensitively on load. Safe to delete (repull rebuilds it). |
-| `logic-apps-consumption.txt` | **Git-ignored cache** for the 🧩 launcher's **Consumption** logic apps: `name\|resourceGroup` per line. Written by ↻ REPULL from an `az resource list` query over the subscription (each consumption app lives in its own resource group). Safe to delete (repull rebuilds it). |
-| `secrets.txt` | **Git-ignored cache** for the 🔑 Token Manager's searchable name list: one Key Vault secret **name** per line (names only, never values). Written by the ↻ LIST button from `az keyvault secret list`. Safe to delete (LIST rebuilds it). |
-| `databricks-secrets.txt` | **Git-ignored cache** for the 🧱 Databricks Secrets browser: one `scope\tkey` per line (names only, never values). Written by the ↻ LIST button from the Databricks REST API. Safe to delete (LIST rebuilds it). |
-| `databricks-secrets-audit.log` | **Git-ignored audit trail** for the 🧱 browser: one line per LIST/GET (`UTC-timestamp  user=…  ACTION`). Append-only, best-effort. Safe to delete. |
 | `DevLauncher.ico` | App icon (blue rounded tile + ⚡). Embedded in the exe and used by the shortcuts. |
 | `AppLauncher.ps1` | **Legacy / unused.** The original PowerShell+WPF version. The exe no longer reads it. Kept for reference; safe to delete. |
 | `Launch.vbs` | **Legacy / unused.** Old no-flash launcher for the PS1 version. |
@@ -42,7 +34,7 @@ wt.exe -w 0 new-tab --title "<name>" --suppressApplicationTitle -d "<path>" powe
 `--suppressApplicationTitle` locks the tab name so `claude` can't overwrite it.
 If `wt.exe` isn't available it falls back to a plain `powershell.exe` window.
 
-The board agent loop option uses its own launch path (`LaunchAgentLoop`, see below).
+The agent supervisor uses its own launch path (`LaunchSupervisor`, see below).
 
 Codex launches use the same `wt.exe` / PowerShell terminal path, with the agent
 command changed to `codex --dangerously-bypass-approvals-and-sandbox
@@ -55,10 +47,15 @@ The ✎ button on tiles/pills opens a launch dialog with these fields:
   the choices reported by that provider. For Claude, refresh uses the project's
   selected account (A or BA). The launcher remembers the last successful list
   separately for Codex and each Claude account. If refresh fails, the previous
-  choices remain available. A first launch can use the built-in choices offline.
-  Claude's **Default model** lets Claude choose. An explicit selection passes
-  the corresponding model ID to the provider. Codex also offers Astra 6.3
-  (`gpt-6.3-astra`) even when Codex does not advertise it. Account access
+  choices remain available. **No Claude model names are built in:** offline the list
+  is the last successful refresh for that account, and before the first refresh it
+  is only **Default model**. Claude's **Default model** lets Claude choose. An
+  explicit selection passes the corresponding model ID to the provider. Codex also
+  offers a short pinned list (`CodexCatalog.Pinned`, e.g. Astra 6.3 `gpt-6.3-astra`)
+  even when Codex does not advertise it; before the first Codex refresh only the
+  pinned models show. **Codex preselects the newest Astra in the list**
+  (`CodexCatalog.NewestAstra`: highest `gpt-<version>-astra`), so a new Astra becomes
+  the default as soon as it is listed. Account access
   determines which models can run. Astra and Fable selections include their
   respective instructions for planning, delegating and reviewing work.
 - **Tab name (optional)** — overrides the terminal tab/window title for this
@@ -110,13 +107,13 @@ Elephant Goldfish, board loop, prompt), because the supervisor picks its own mod
 and roles. Only Tab name still applies.
 - **Start** (`LaunchSupervisor`) runs `node script/supervisor.mjs --agent claude|codex|both`
   in the project folder, in a tab of its OWN Windows Terminal window named
-  `devlauncher-supervisor-<project>-<hash of the path>` (`AgentLoops.SupervisorWindow`). Default tab title
+  `devlauncher-supervisor-<project>-<hash of the path>` (`Supervisors.WindowName`). Default tab title
   `<project> supervisor <agents>`. Same pattern as the old headless loop: PowerShell starts node
   with `Start-Process -NoNewWindow`, writes the lock, waits, prints "Supervisor ended (exit
   code N)" and the tab stays open. The tab gets `DEVLAUNCHER_EXE` (path of this exe) so the
   supervisor can open sessions (below), the usual `CLAUDE*` scrub, and `CLAUDE_CONFIG_DIR=~\.claude-ba`
   for a BA project unless the agents are codex only.
-- **One supervisor per project, whatever its agents** (`AgentLoops.FindSupervisor`): lock file
+- **One supervisor per project, whatever its agents** (`Supervisors.Find`): lock file
   `%TEMP%\DevLauncher\loops\<path>-supervisor.lock` (pid / start ticks / tab / window / agents),
   plus the PEB scan for a `<project>\script\supervisor.mjs` node started elsewhere. Start while
   one runs **brings its window to the front** (`wt -w <window> focus-tab -t 0`) instead of starting
@@ -178,53 +175,21 @@ if (r.status !== 0) throw new Error(`launcher refused: ${r.stdout.trim()}`);
   command line; every tab launch then goes there instead of Windows Terminal (`Env.TerminalExe`).
   `wt.exe` resolves through its App Paths registry entry, so a fake on PATH is NOT picked up.
 
-## Board agent loop (launch dialog checkbox, 2026-12-12)
-**Changed the same afternoon (Riley):** the checkbox no longer runs the headless
-`script/agent-loop.mjs`. It opens a NORMAL interactive session (same tab, same
-`Launch()` path as every other launch) so Riley can type into it at any time, and gives
-it the project's board kickoff prompt: `docs/process/kickoff-claude.md` or
-`docs/process/kickoff-codex.md` (handled in `LaunchWithPrompt`). `{{STOP_RULE}}` in that
-file becomes "for exactly one card, then stop and report" (**One card**) or "until there is
-nothing left you can take" (**Continuous**). The prompt box stays enabled as **EXTRA
-INSTRUCTIONS (OPTIONAL)** and is appended as "Extra instructions from Riley for this
-session: ...". The model picker stays enabled (Codex: Astra 6.3 works interactively, which
-the headless `codex exec` on CLI 0.167.1 refuses). Codex gets goal mode ticked automatically.
-Default tab title "<project> board <agent>". A missing kickoff file shows a message box.
-`LaunchAgentLoop`, the lock files and Stop loop are still in the source but unused by the
-dialog now. The paragraphs below describe the earlier headless behaviour.
-
-
-For projects with `script\agent-loop.mjs` (cura today). The checkbox is greyed out with the
-tooltip "This project has no agent loop." otherwise (the tooltip sits on a wrapper panel,
-because a disabled WinForms control gets no mouse events). Checked, it shows **One card
-(test)** (default, `--once`) / **Continuous** (`--watch`), disables the prompt box and every
-prompt-shaping option (Work until goal, Handoff, Approve and Deploy PR, plus Loop every,
-Elephant Goldfish, Read CLAUDE.md, Simple com, which would do nothing), and keeps Tab name.
-- **Model picker is disabled** ("Models are set by the loop's role configuration."). The loop
-  does take `--model`, but it sets the whole card session, not the planner/reviewer roles:
-  for Claude those are subagents pinned in the project's `.claude/agents/*.md` (opus/sonnet),
-  for Codex one `codex exec` runs every stage. Riley asked for per-role only, so not passed.
-- **Start** (`LaunchAgentLoop`) opens a `wt` tab titled `<project> loop claude|codex` (or the
-  Tab name) running PowerShell: `Start-Process node -NoNewWindow -PassThru` with
-  `script/agent-loop.mjs --agent <a> --once|--watch`, then `WaitForExit()` in try/finally, so
-  the tab stays open (`-NoExit`) and prints "Agent loop ended (exit code N)". Same `CLAUDE*`
-  env scrub as a normal launch; a BA project gets `CLAUDE_CONFIG_DIR=~\.claude-ba` (the loop
-  spawns plain `claude`, so the `claudeba` profile function would not apply).
-- **One loop per project + provider** (`AgentLoops.Find`): (1) lock file
-  `%TEMP%\DevLauncher\loops\<path>-<agent>.lock` = node pid / UTC start ticks / tab title
-  ("pending" for 60s right after Start); valid only while that exact node process lives.
-  (2) Loops started anywhere else: every `node.exe` command line + working folder is read
-  from its PEB (`ReadProcessStrings`) and matched to `<project>\script\agent-loop.mjs --agent <a>`.
-  A second Start is refused with a message naming the tab (or the outside node pid).
-- **Stopping is always Ctrl+C, never a kill** (the loop's SIGINT handler releases its card):
-  - **Stop loop** button (in the dialog when a launcher-started loop is running) runs
-    `DevLauncher.exe --send-ctrl-c <nodePid>` (helper mode in `Program.Main`: AttachConsole +
-    GenerateConsoleCtrlEvent). Not offered for outside loops, whose console may be shared.
-  - **Closing the tab** sends CTRL_CLOSE, which Node reports as SIGHUP, which the loop ignores.
-    So node starts with `--import %TEMP%\DevLauncher\loops\close-guard.mjs` (written by the
-    launcher, outside the project) mapping SIGHUP to the loop's own SIGINT handler. Windows
-    allows about 5 s after CTRL_CLOSE; a release (two `board.mjs` calls) takes well under 1 s.
-  - Tested with a fake loop (Stop and tab close both ran the full release) and live on cura.
+## Board mode (launch dialog "Run board agent loop" checkbox, 2026-12-12)
+Opens a NORMAL interactive session (same tab, same `Launch()` path as every other launch)
+so Riley can type into it at any time, and gives it the project's board kickoff prompt:
+`docs/process/kickoff-claude.md` or `docs/process/kickoff-codex.md` (handled in
+`LaunchWithPrompt`). The checkbox is offered only when the project has one of those files
+(`BoardAvailable`; tooltip otherwise). `{{STOP_RULE}}` in that file becomes "for exactly one
+card, then stop and report" (**One card**) or "until there is nothing left you can take"
+(**Continuous**). The prompt box stays enabled as **EXTRA INSTRUCTIONS (OPTIONAL)** and is
+appended as "Extra instructions from Riley for this session: ...". The model picker stays
+enabled. Codex gets goal mode ticked automatically. The prompt add-ons (Loop, Elephant
+Goldfish, Read CLAUDE.md, Simple com, Handoff, Approve PR) are greyed out and do NOT apply
+(Riley, 2026-12-12: the kickoff prompt carries its own instructions). Default tab title
+"<project> board <agent>". A missing or unreadable kickoff file shows a message box.
+The earlier headless runner (`script/agent-loop.mjs` in a tab, `LaunchAgentLoop`) was
+deleted on 2026-12-12; its lock / Ctrl+C / close-guard machinery lives on in `Supervisors`.
 
 Prompt composition order matters and is fixed in `LaunchWithPrompt()`:
 `/loop <N>m /egm:egm-brainstorm Read CLAUDE.md first. Use the last available handoff… <Simple-com rule> <Fable rule> <prompt>` —
@@ -236,6 +201,25 @@ so the final text reads top-down.
 
 Dialog buttons are custom flat dark-theme buttons (`MakeDialogButton`) — default
 WinForms buttons render black-on-grey and are unreadable on the dark forms.
+
+## Where settings live (2026-12-12)
+Per-user settings and caches are in `%APPDATA%\DevLauncher\` (`Settings.Dir`; override with
+the `DEVLAUNCHER_SETTINGS_DIR` environment variable, for tests). The repo holds code, docs,
+`.env.example` and `apps.txt` only.
+- In the settings folder: `accounts.txt` (A/BA per project), `favorites.txt` (stars),
+  `recent.txt` (launch times), `view.txt` (tiles/rows), `codex-models.json`,
+  `claude-models.json`, `claudeba-models.json` (last successful model refresh),
+  `logic-apps.txt`, `logic-apps-consumption.txt`, `secrets.txt`, `databricks-secrets.txt`,
+  `databricks-secrets-audit.log`. All formats are unchanged.
+- **Migration:** at startup `Settings.MigrateAll()` copies any of those files that still sit
+  next to the exe into the settings folder if it has none yet. It copies, never moves.
+- **Kept in the repo:** `apps.txt` (prompt overrides; it is launcher configuration that is
+  reviewed like code). `.env` stays next to the exe, git-ignored, as before.
+- Every name above stays in `.gitignore` so an old exe writing next to itself cannot put
+  them back into git.
+- `recent.txt`: a normal launch merges the file from disk first (newest time per project
+  wins) and rewrites it; an `--open-session` request only appends one line. Reading takes
+  the newest time per project, so duplicate lines are harmless.
 
 ## Folder viewer (the 📁 button)
 Every tile, row, and favorites pill has a 📁 button that opens `FolderViewerForm`

@@ -1,21 +1,21 @@
 # Local, environment-specific config & secrets — never commit.
 .env
+
+# Per-user settings and caches now live in %APPDATA%\DevLauncher (see CLAUDE.md,
+# "Where settings live"). These names stay ignored so an older copy of the exe that
+# still writes next to itself can never put them back into the repo.
+accounts.txt
+favorites.txt
+recent.txt
+view.txt
 codex-models.json
 codex-models.json.*.tmp
 claude-models.json
 claude-models.json.*.tmp
 claudeba-models.json
 claudeba-models.json.*.tmp
-
-# 🧩 Logic Apps launcher caches (rebuilt by the ↻ REPULL button).
 logic-apps.txt
 logic-apps-consumption.txt
-
-# 🔑 Token Manager cached secret NAMES (names only, never values;
-# rebuilt by the ↻ LIST button).
 secrets.txt
-
-# 🧱 Databricks Secrets browser: cached scope/key NAMES (names only, never
-# values) + the local audit log. Both rebuilt/appended by the app.
 databricks-secrets.txt
 databricks-secrets-audit.log

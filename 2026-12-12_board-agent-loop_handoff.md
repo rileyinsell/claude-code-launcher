@@ -34,8 +34,12 @@ starts `node script/agent-loop.mjs --agent claude|codex --once|--watch` in a ter
 - Fake loop (scratchpad): Stop button path and closing a real Windows Terminal window both ran
   the full SIGINT release (two child node calls) and cleared the lock.
 - cura, Codex one card: tab "cura loop codex" showed the normal start lines (health ok, next card
-  T314, claim, worktree, "Running codex on T314").
-- cura, Claude one card: see the result line below.
+  T314, claim, worktree, "Running codex on T314"), finished at 19:33 UTC with "Done after 1 card(s)",
+  released T314, and the tab printed "Agent loop ended (exit code 0)" and stayed open.
+- cura, Claude one card (run 19:38 UTC, after the outside loop ended): normal start lines, claimed
+  T298, then the loop's own worktree health check found free memory at the 2 GB minimum
+  ("LOW"), released T298 cleanly and exited 0 with "Done after 0 card(s)". Launcher side passed;
+  no card was worked because the machine was low on memory.
 - Duplicate refusal: verified live. Another session's hand-started `--agent claude --once` loop
   (node pid 24520, card T312) is detected and a launcher Claude loop is refused.
 

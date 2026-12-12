@@ -61,6 +61,10 @@ The ✎ button on tiles/pills opens a launch dialog with these fields:
   launch only; empty = project name (current behavior).
 - **Loop every N min (checkbox + numeric)** — wraps the final prompt as
   `/loop <N>m <prompt>` so Claude re-runs it on that interval.
+- **Work until the goal is complete** appears when Codex is selected. Enter the
+  outcome in the prompt field and check this option to start goal mode. Codex
+  continues when ready, so there is no interval to set. In the session, use
+  `/goal` to check progress and `/goal pause` to pause.
 - **Read CLAUDE.md first (checkbox, default ON)** — prepends
   `Read CLAUDE.md first.` to the prompt. Skipped automatically if the prompt
   already mentions CLAUDE.md (the default prompts do), so it never stutters.

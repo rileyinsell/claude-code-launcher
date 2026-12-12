@@ -21,6 +21,7 @@ class AppEntry
 {
     public string Name = "", Path = "", Prompt = "";
     public string Provider = "Claude"; // Claude default; Codex selected only from the launch dialog
+    public bool CodexGoal;
     public string Model = "";     // claude --model id; empty = CLI default
     public string TabTitle = "";  // terminal tab name override; empty = Name
     public DateTime Modified;
@@ -42,6 +43,7 @@ class LaunchOptions
     public bool ApproveDeployPr;
     public bool SimpleComm;
     public bool EgmBrainstorm;
+    public bool CodexGoal;
     public int LoopMinutes;
 }
 
@@ -1200,16 +1202,27 @@ class LauncherForm : Form
         // front: `/loop 5m /egm:egm-brainstorm ...` loops the slash command.
         if (opts.EgmBrainstorm && opts.Provider == "Claude")
             prompt = EgmBrainstormCmd + " " + prompt;
-        if (opts.LoopMinutes > 0)
+        if (opts.Provider == "Claude" && opts.LoopMinutes > 0)
             prompt = "/loop " + opts.LoopMinutes + "m " + prompt;
+        if (opts.CodexGoal)
+            prompt = CodexGoalPreamble + prompt;
 
         var oneOff = new AppEntry {
             Name = app.Name, Path = app.Path, Prompt = prompt,
-            Provider = opts.Provider, Model = opts.Model, TabTitle = opts.TabTitle };
+            Provider = opts.Provider, Model = opts.Model, TabTitle = opts.TabTitle,
+            CodexGoal = opts.CodexGoal };
         Launch(oneOff);
     }
 
     static readonly string[] ProviderLabels = { "Claude", "Codex" };
+
+    // Codex treats a startup argument as a user message. Its /goal command is
+    // parsed only in the interactive composer, so request the native tool here.
+    const string CodexGoalPreamble =
+        "Before starting the task, use the native create_goal tool to set an active goal " +
+        "for this session. Capture the requested outcome and its completion criteria from " +
+        "the instructions below. If goal creation fails, stop and report the problem. " +
+        "Once the goal is active, carry out the instructions and verify completion.\n\n";
 
     // Slash command for the Elephant Goldfish Model brainstorm skill (egm plugin).
     const string EgmBrainstormCmd = "/egm:egm-brainstorm";
@@ -1369,6 +1382,12 @@ class LauncherForm : Form
                 Font = new Font("Segoe UI", 9F), BackColor = Color.Transparent };
             loopCheck.CheckedChanged += (s, e) => loopBox.Enabled = loopCheck.Checked;
 
+            var goalCheck = new CheckBox {
+                Text = "Work until the goal is complete", AutoSize = true,
+                Location = loopCheck.Location, Visible = false,
+                ForeColor = fieldFore, BackColor = Color.Transparent,
+                Font = new Font("Segoe UI", 9.5F), Cursor = Cursors.Hand };
+
             var claudeMdCheck = new CheckBox {
                 Text = "Read CLAUDE.md first", AutoSize = true, Checked = true,
                 Location = new Point(452, 136),
@@ -1428,7 +1447,8 @@ class LauncherForm : Form
                 modelBox.Items.AddRange(codex ? CodexModelLabels : ClaudeModelLabels);
                 modelBox.SelectedIndex = 0;
                 modelBox.EndUpdate();
-                loopCheck.Enabled = !codex;
+                loopCheck.Visible = loopBox.Visible = minLabel.Visible = !codex;
+                goalCheck.Visible = codex;
                 loopBox.Enabled = !codex && loopCheck.Checked;
                 minLabel.Enabled = !codex;
                 egmCheck.Enabled = !codex;
@@ -1472,6 +1492,7 @@ class LauncherForm : Form
             dlg.Controls.Add(tabBox);
             dlg.Controls.Add(loopCheck);
             dlg.Controls.Add(loopBox);
+            dlg.Controls.Add(goalCheck);
             dlg.Controls.Add(minLabel);
             dlg.Controls.Add(claudeMdCheck);
             dlg.Controls.Add(simpleCheck);
@@ -1505,6 +1526,7 @@ class LauncherForm : Form
                 ApproveDeployPr = approveDeployCheck.Checked,
                 SimpleComm = simpleCheck.Checked,
                 EgmBrainstorm = !pickedCodex && egmCheck.Checked,
+                CodexGoal = pickedCodex && goalCheck.Checked,
                 LoopMinutes = !pickedCodex && loopCheck.Checked ? (int)loopBox.Value : 0 };
         }
     }
@@ -1581,6 +1603,7 @@ class LauncherForm : Form
             string codexModel = (a.Model != null && a.Model.Length > 0)
                 ? " -m '" + PsSingleQuote(a.Model) + "'" : "";
             return "codex --dangerously-bypass-approvals-and-sandbox"
+                 + (a.CodexGoal ? " --enable goals" : "")
                  + codexModel;
         }
 

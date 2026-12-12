@@ -45,6 +45,15 @@ class LaunchOptions
     public bool EgmBrainstorm;
     public bool CodexGoal;
     public int LoopMinutes;
+    // Board mode: an interactive session given the project's board kickoff prompt
+    // (docs/process/kickoff-<agent>.md); the prompt box becomes extra instructions.
+    public bool AgentLoop;
+    public bool AgentLoopContinuous;   // false = --once (one card, test), true = --watch
+    // Agent supervisor (script/supervisor.mjs in the project). When set, the tab runs
+    // `node script/supervisor.mjs --agent claude|codex|both`; every other option except
+    // the tab name is ignored, because the supervisor picks its own models and prompts.
+    public bool Supervisor;
+    public string SupervisorAgents = "both";   // claude | codex | both
 }
 
 // Tiny .env reader (KEY=VALUE, # comments, optional surrounding quotes). Keeps
@@ -53,6 +62,18 @@ class LaunchOptions
 // falls back to the supplied default, so the app still runs without a .env.
 static class Env
 {
+    // Terminal program for every tab. DEVLAUNCHER_WT_EXE (process environment, not .env)
+    // points it elsewhere for tests, e.g. a fake that records the command instead of
+    // opening a tab. Unset = Windows Terminal, as always.
+    public static string TerminalExe
+    {
+        get
+        {
+            string o = Environment.GetEnvironmentVariable("DEVLAUNCHER_WT_EXE");
+            return string.IsNullOrEmpty(o) ? "wt.exe" : o;
+        }
+    }
+
     static Dictionary<string, string> map;
 
     static void Load()
@@ -89,14 +110,555 @@ static class Env
     }
 }
 
+static class CodexCatalog
+{
+    // Keep the requested Astra and the launcher's historical picks available
+    // even when Codex omits them from its visible catalog.
+    static readonly string[] Pinned = { "gpt-6.3-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.3-codex-spark", "gpt-5.5" };
+    static readonly string[] Offline = { "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol",
+        "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-luna" };
+    static readonly string CachePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "codex-models.json");
+
+    public class CatalogData { public Model[] models { get; set; } }
+    public class Model
+    {
+        public string slug { get; set; }
+        public string display_name { get; set; }
+        public string visibility { get; set; }
+    }
+
+    static List<KeyValuePair<string,string>> Choices(IEnumerable<Model> models)
+    {
+        var result = new List<KeyValuePair<string,string>>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        Action<string,string> add = (id, name) => {
+            if (!seen.Add(id)) return;
+            string label = String.IsNullOrWhiteSpace(name) ? id : name.Trim();
+            if (label.StartsWith("GPT-", StringComparison.OrdinalIgnoreCase))
+            {
+                label = label.Substring(4).Replace('-', ' ');
+                label = System.Globalization.CultureInfo.InvariantCulture.TextInfo.ToTitleCase(label.ToLowerInvariant());
+            }
+            result.Add(new KeyValuePair<string,string>(id, label));
+        };
+        foreach (Model model in models) add(model.slug, model.display_name);
+        foreach (string id in Pinned) add(id, null);
+        return result;
+    }
+
+    static Model[] Parse(string json)
+    {
+        var serializer = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
+        var catalog = serializer.Deserialize<CatalogData>(json);
+        if (catalog == null || catalog.models == null) throw new InvalidDataException("Codex returned an unreadable model list.");
+        var visible = catalog.models.Where(m => m != null && m.visibility == "list" && m.slug != null &&
+            CatalogIO.ValidId(m.slug)).ToArray();
+        if (visible.Length == 0) throw new InvalidDataException("Codex returned no visible models.");
+        return visible;
+    }
+
+    public static List<KeyValuePair<string,string>> Load()
+    {
+        try { return Choices(Parse(File.ReadAllText(CachePath))); }
+        catch { return Choices(Offline.Select(id => new Model { slug = id })); }
+    }
+
+    public static List<KeyValuePair<string,string>> Refresh()
+    {
+        // Resolve the same PowerShell command used for launching Codex, including npm's shim.
+        var info = new ProcessStartInfo("powershell.exe",
+            "-NoLogo -NoProfile -NonInteractive -Command \"[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); codex debug models; exit $LASTEXITCODE\"");
+        var visible = Parse(CatalogIO.Run("Codex", info, null));
+        CatalogIO.Save(CachePath, new CatalogData { models = visible });
+        return Choices(visible);
+    }
+}
+
+static class ClaudeCatalog
+{
+    public class Model
+    {
+        public string value { get; set; }
+        public string resolvedModel { get; set; }
+        public string displayName { get; set; }
+    }
+    public class CatalogData { public Model[] models { get; set; } }
+    public class Response
+    {
+        public string subtype { get; set; }
+        public string request_id { get; set; }
+        public CatalogData response { get; set; }
+    }
+    public class Envelope { public string type { get; set; } public Response response { get; set; } }
+
+    static readonly Model[] Offline = {
+        Preset("claude-opus-5-5", "Opus 5.5"), Preset("claude-opus-5", "Opus 5"), Preset("claude-opus-4-8", "Opus 4.8"),
+        Preset("claude-fable-5-1", "Fable 5.1"), Preset("claude-fable-5", "Fable 5"), Preset("claude-sonnet-5", "Sonnet 5"),
+        Preset("claude-haiku-4-5", "Haiku 4.5") };
+    static Model Preset(string id, string label) { return new Model { value = id, displayName = label }; }
+
+    static string CachePath(string cli)
+    {
+        if (cli != "claude" && cli != "claudeba") throw new InvalidOperationException("Model refresh supports the A and BA accounts.");
+        return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, cli + "-models.json");
+    }
+
+    static List<KeyValuePair<string,string>> Choices(Model[] models)
+    {
+        var result = new List<KeyValuePair<string,string>> { new KeyValuePair<string,string>("", "Default model") };
+        var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var model in models)
+        {
+            if (model == null || model.value == "default") continue;
+            string id = String.IsNullOrEmpty(model.resolvedModel) ? model.value : model.resolvedModel;
+            if (CatalogIO.ValidId(id) && ids.Add(id))
+                result.Add(new KeyValuePair<string,string>(id, String.IsNullOrWhiteSpace(model.displayName) ? id : model.displayName.Trim()));
+        }
+        if (ids.Count == 0) throw new InvalidDataException("Claude returned no selectable models.");
+        foreach (var preset in Offline)
+            if (!result.Any(p => p.Value == preset.displayName) && ids.Add(preset.value))
+                result.Add(new KeyValuePair<string,string>(preset.value, preset.displayName));
+        return result;
+    }
+
+    public static List<KeyValuePair<string,string>> Load(string cli)
+    {
+        try { return Choices(new JavaScriptSerializer().Deserialize<Model[]>(File.ReadAllText(CachePath(cli)))); }
+        catch { return Choices(Offline); }
+    }
+
+    public static List<KeyValuePair<string,string>> Refresh(string cli)
+    {
+        string path = CachePath(cli);
+        var info = new ProcessStartInfo("claude.exe", "-p --safe-mode --input-format stream-json --output-format stream-json --verbose --no-session-persistence");
+        foreach (string key in info.EnvironmentVariables.Keys.Cast<string>().ToArray())
+            if (key.StartsWith("CLAUDE", StringComparison.OrdinalIgnoreCase)) info.EnvironmentVariables.Remove(key);
+        if (cli == "claudeba")
+            info.EnvironmentVariables["CLAUDE_CONFIG_DIR"] = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude-ba");
+        const string request = "{\"type\":\"control_request\",\"request_id\":\"models\",\"request\":{\"subtype\":\"initialize\"}}";
+        string output = CatalogIO.Run("Claude", info, request);
+        var serializer = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
+        using (var reader = new StringReader(output))
+        {
+            string line;
+            while ((line = reader.ReadLine()) != null)
+            {
+                if (String.IsNullOrWhiteSpace(line)) continue;
+                var envelope = serializer.Deserialize<Envelope>(line);
+                if (envelope == null || envelope.type != "control_response" || envelope.response == null) continue;
+                var reply = envelope.response;
+                if (reply.request_id != "models" || reply.subtype != "success" || reply.response == null || reply.response.models == null) continue;
+                var choices = Choices(reply.response.models);
+                CatalogIO.Save(path, reply.response.models);
+                return choices;
+            }
+        }
+        throw new InvalidDataException("Claude did not return a model list for this account.");
+    }
+}
+
+static class CatalogIO
+{
+    public static bool ValidId(string id)
+    {
+        return id != null && Regex.IsMatch(id, @"\A[A-Za-z0-9][A-Za-z0-9._-]*\z");
+    }
+
+    public static string Run(string provider, ProcessStartInfo info, string input)
+    {
+        info.UseShellExecute = false;
+        info.CreateNoWindow = true;
+        info.RedirectStandardOutput = true;
+        info.StandardOutputEncoding = Encoding.UTF8;
+        info.RedirectStandardError = true;
+        info.RedirectStandardInput = input != null;
+        using (var process = Process.Start(info))
+        {
+            var output = process.StandardOutput.ReadToEndAsync();
+            process.BeginErrorReadLine();
+            if (input != null)
+            {
+                process.StandardInput.WriteLine(input);
+                process.StandardInput.Close();
+            }
+            if (!process.WaitForExit(30000))
+            {
+                using (var kill = Process.Start(new ProcessStartInfo("taskkill.exe", "/F /T /PID " + process.Id) {
+                    UseShellExecute = false, CreateNoWindow = true })) kill.WaitForExit(3000);
+                throw new TimeoutException(provider + " took longer than 30 seconds to return its model list.");
+            }
+            if (process.ExitCode != 0) throw new InvalidOperationException(provider + " could not list models. Check that it is installed and signed in.");
+            return output.GetAwaiter().GetResult();
+        }
+    }
+
+    public static void Save(string path, object models)
+    {
+        string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllText(temporary, new JavaScriptSerializer().Serialize(models));
+            if (File.Exists(path)) File.Replace(temporary, path, null);
+            else
+            {
+                try { File.Move(temporary, path); }
+                catch (IOException) { if (!File.Exists(path)) throw; File.Replace(temporary, path, null); }
+            }
+        }
+        finally { if (File.Exists(temporary)) File.Delete(temporary); }
+    }
+}
+
+// Board agent loop support (the launch dialog's "Run board agent loop" option).
+// A project opts in by having script/agent-loop.mjs. The launcher starts
+//   node script/agent-loop.mjs --agent claude|codex --once|--watch
+// in a Windows Terminal tab and keeps a small lock file per project + provider so a
+// second loop for the same pair is refused. Stopping always goes through Ctrl+C
+// (the loop's SIGINT handler releases its claimed card); nothing is killed outright.
+static class AgentLoops
+{
+    public const string ScriptRel = @"script\agent-loop.mjs";
+
+    public static bool Available(string projectPath)
+    {
+        try { return File.Exists(Path.Combine(projectPath, ScriptRel)); }
+        catch { return false; }
+    }
+
+    static string StateDir { get { return Path.Combine(Path.GetTempPath(), "DevLauncher", "loops"); } }
+
+    // One lock file per (project folder, provider). Name = sanitized full path + agent.
+    public static string LockPath(string projectPath, string agent)
+    {
+        string full = Path.GetFullPath(projectPath).TrimEnd('\\').ToLowerInvariant();
+        return Path.Combine(StateDir, Regex.Replace(full, @"[^a-z0-9]+", "_") + "-" + agent + ".lock");
+    }
+
+    // External = a loop this launcher did not start (found by scanning node processes).
+    // It is reported but never sent Ctrl+C: its console may be shared with other tools.
+    public class Running { public int Pid; public string Tab = "", Window = "", Agents = ""; public bool Starting, External; }
+
+    // Lock format (3 lines): node pid or "pending" / UTC start ticks / tab title.
+    // "pending" is written by the launcher the moment Start is clicked and replaced by
+    // the tab once node is running; it counts as running for 60 seconds. A pid counts
+    // only while that exact process (same start time) is alive, so a closed tab or a
+    // finished loop never blocks the next start.
+    public static Running Find(string projectPath, string agent)
+    {
+        return FindLaunched(LockPath(projectPath, agent)) ?? FindExternal(projectPath, "agent-loop.mjs", agent);
+    }
+
+    // The project's agent supervisor (script/supervisor.mjs): at most ONE per project,
+    // whatever agents it runs, so two supervisors never fight over the same board.
+    public static Running FindSupervisor(string projectPath)
+    {
+        return FindLaunched(LockPath(projectPath, "supervisor")) ?? FindExternal(projectPath, "supervisor.mjs", null);
+    }
+
+    public const string SupervisorRel = @"script\supervisor.mjs";
+
+    public static bool SupervisorAvailable(string projectPath)
+    {
+        try { return File.Exists(Path.Combine(projectPath, SupervisorRel)); }
+        catch { return false; }
+    }
+
+    // Each supervisor gets its own named Windows Terminal window, so "take me to the
+    // running one" is a plain `wt -w <name> focus-tab -t 0` (brings that window up).
+    public static string SupervisorWindow(string projectPath)
+    {
+        string leaf = Path.GetFileName(Path.GetFullPath(projectPath).TrimEnd('\\')).ToLowerInvariant();
+        string full = Path.GetFullPath(projectPath).TrimEnd('\\').ToLowerInvariant();
+        uint h = 2166136261;   // FNV-1a of the full path: My.App and my-app get different windows
+        foreach (char c in full) { h ^= c; h *= 16777619; }
+        return "devlauncher-supervisor-" + Regex.Replace(leaf, @"[^a-z0-9]+", "-").Trim('-') + "-" + h.ToString("x8");
+    }
+
+    public static bool FocusWindow(string window)
+    {
+        if (string.IsNullOrEmpty(window)) return false;
+        try
+        {
+            Process.Start(new ProcessStartInfo(Env.TerminalExe, "-w " + window + " focus-tab -t 0") { UseShellExecute = true });
+            return true;
+        }
+        catch { return false; }
+    }
+
+    static Running FindLaunched(string lockFile)
+    {
+        string[] lines;
+        try { if (!File.Exists(lockFile)) return null; lines = File.ReadAllLines(lockFile); }
+        catch { return null; }
+        if (lines.Length < 2) return null;
+        long ticks;
+        if (!long.TryParse(lines[1].Trim(), out ticks)) return null;
+        string tab = lines.Length > 2 ? lines[2] : "";
+        string window = lines.Length > 3 ? lines[3].Trim() : "";
+        string agents = lines.Length > 4 ? lines[4].Trim() : "";
+        if (lines[0].Trim() == "pending")
+            return (DateTime.UtcNow.Ticks - ticks) < TimeSpan.FromSeconds(60).Ticks
+                ? new Running { Tab = tab, Window = window, Agents = agents, Starting = true } : null;
+        int pid;
+        if (!int.TryParse(lines[0].Trim(), out pid)) return null;
+        try
+        {
+            using (var p = Process.GetProcessById(pid))
+            {
+                if (p.HasExited) return null;
+                if (!p.ProcessName.Equals("node", StringComparison.OrdinalIgnoreCase)) return null;
+                long started = p.StartTime.ToUniversalTime().Ticks;
+                if (Math.Abs(started - ticks) > TimeSpan.FromSeconds(2).Ticks) return null; // pid reused
+                return new Running { Pid = pid, Tab = tab, Window = window, Agents = agents };
+            }
+        }
+        catch { return null; }   // no such process
+    }
+
+    // Loops started by hand or by another tool (e.g. `node script/agent-loop.mjs --agent
+    // claude --once` from a terminal). Each node.exe's command line and working folder
+    // are read from its process block, so a relative script path still maps to a project.
+    static Running FindExternal(string projectPath, string scriptName, string agent)
+    {
+        string want = Path.GetFullPath(projectPath).TrimEnd('\\');
+        var agentRe = agent == null ? null
+            : new Regex(@"--agent\s+""?" + Regex.Escape(agent) + @"(""|\s|$)", RegexOptions.IgnoreCase);
+        string sn = Regex.Escape(scriptName);
+        var scriptRe = new Regex(@"(""([^""]*" + sn + @")""|(\S*" + sn + @"))", RegexOptions.IgnoreCase);
+        Process[] nodes;
+        try { nodes = Process.GetProcessesByName("node"); } catch { return null; }
+        foreach (var p in nodes)
+        {
+            try
+            {
+                string cwd, cmd;
+                if (!ReadProcessStrings(p.Id, out cwd, out cmd)) continue;
+                if (agentRe != null && !agentRe.IsMatch(cmd)) continue;
+                var m = scriptRe.Match(cmd);
+                if (!m.Success) continue;
+                string script = m.Groups[2].Success && m.Groups[2].Value.Length > 0 ? m.Groups[2].Value : m.Groups[3].Value;
+                string full = Path.GetFullPath(Path.IsPathRooted(script) ? script : Path.Combine(cwd, script));
+                string project = Path.GetDirectoryName(Path.GetDirectoryName(full));
+                if (project != null && project.TrimEnd('\\').Equals(want, StringComparison.OrdinalIgnoreCase))
+                    return new Running { Pid = p.Id, External = true };
+            }
+            catch { }
+            finally { p.Dispose(); }
+        }
+        return null;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct ProcessBasicInfo
+    {
+        public IntPtr ExitStatus, PebBaseAddress, AffinityMask, BasePriority, UniqueProcessId, InheritedFromUniqueProcessId;
+    }
+    [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr h, int cls, ref ProcessBasicInfo pbi, int len, out int ret);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(int access, bool inherit, int pid);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool ReadProcessMemory(IntPtr h, IntPtr addr, byte[] buf, IntPtr size, out IntPtr read);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+
+    static byte[] ReadMem(IntPtr h, IntPtr addr, int len)
+    {
+        var buf = new byte[len]; IntPtr got;
+        return ReadProcessMemory(h, addr, buf, (IntPtr)len, out got) && (long)got == len ? buf : null;
+    }
+
+    // UNICODE_STRING (x64): ushort Length, ushort MaximumLength, padding, PWSTR Buffer.
+    static string ReadUnicodeString(IntPtr h, IntPtr addr)
+    {
+        var hdr = ReadMem(h, addr, 16);
+        if (hdr == null) return null;
+        int len = BitConverter.ToUInt16(hdr, 0);
+        var text = ReadMem(h, (IntPtr)BitConverter.ToInt64(hdr, 8), len);
+        return text == null ? null : Encoding.Unicode.GetString(text);
+    }
+
+    // Working folder + command line of another 64-bit process of this user, read from
+    // its PEB -> RTL_USER_PROCESS_PARAMETERS (CurrentDirectory at 0x38, CommandLine at 0x70).
+    static bool ReadProcessStrings(int pid, out string cwd, out string cmd)
+    {
+        cwd = cmd = null;
+        if (IntPtr.Size != 8) return false;
+        IntPtr h = OpenProcess(0x0410, false, pid);   // QUERY_INFORMATION | VM_READ
+        if (h == IntPtr.Zero) return false;
+        try
+        {
+            var pbi = new ProcessBasicInfo(); int ret;
+            if (NtQueryInformationProcess(h, 0, ref pbi, Marshal.SizeOf(pbi), out ret) != 0) return false;
+            var pp = ReadMem(h, IntPtr.Add(pbi.PebBaseAddress, 0x20), 8);
+            if (pp == null) return false;
+            var parms = (IntPtr)BitConverter.ToInt64(pp, 0);
+            cwd = ReadUnicodeString(h, IntPtr.Add(parms, 0x38));
+            cmd = ReadUnicodeString(h, IntPtr.Add(parms, 0x70));
+            return cwd != null && cmd != null;
+        }
+        finally { CloseHandle(h); }
+    }
+
+    public static void WritePending(string projectPath, string agent, string tab, string window = "", string agents = "")
+    {
+        Directory.CreateDirectory(StateDir);
+        File.WriteAllLines(LockPath(projectPath, agent),
+            new[] { "pending", DateTime.UtcNow.Ticks.ToString(), tab, window, agents });
+    }
+
+    // Closing a terminal tab sends CTRL_CLOSE_EVENT, which Node reports as SIGHUP, and
+    // the loop only listens for SIGINT. This preload (passed with node --import, kept
+    // outside the project so the project is untouched) forwards SIGHUP to the loop's own
+    // SIGINT handler, so closing the tab releases the card the same way Ctrl+C does.
+    const string CloseGuardJs =
+        "// Written by Dev Launcher. Closing the terminal tab reaches Node as SIGHUP;\n" +
+        "// hand it to the agent loop's own Ctrl+C (SIGINT) handler so it releases its card.\n" +
+        "process.on(\"SIGHUP\", () => {\n" +
+        "  if (process.listenerCount(\"SIGINT\") > 0) process.emit(\"SIGINT\", \"SIGINT\");\n" +
+        "  else process.exit(129);\n" +
+        "});\n";
+
+    public static string EnsureCloseGuard()
+    {
+        Directory.CreateDirectory(StateDir);
+        string f = Path.Combine(StateDir, "close-guard.mjs");
+        try
+        {
+            if (!File.Exists(f) || File.ReadAllText(f) != CloseGuardJs)
+                File.WriteAllText(f, CloseGuardJs, new UTF8Encoding(false));
+        }
+        catch { /* in use by a running loop with the same content: fine */ }
+        return f;
+    }
+
+    // Ask a running loop to stop: a helper copy of this exe attaches to the loop's
+    // console and sends Ctrl+C. Returns null on success, else a reason.
+    public static string RequestStop(int pid)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo(Application.ExecutablePath, "--send-ctrl-c " + pid)
+            { UseShellExecute = false, CreateNoWindow = true };
+            using (var p = Process.Start(psi))
+            {
+                if (!p.WaitForExit(10000)) return "the Ctrl+C helper did not finish";
+                return p.ExitCode == 0 ? null : "could not reach the loop's console (code " + p.ExitCode + ")";
+            }
+        }
+        catch (Exception ex) { return ex.Message; }
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool AttachConsole(uint pid);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool FreeConsole();
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetConsoleCtrlHandler(IntPtr handler, bool add);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GenerateConsoleCtrlEvent(uint ctrlEvent, uint processGroupId);
+
+    // Helper-process side of RequestStop (see Program.Main). CTRL_C_EVENT to group 0
+    // reaches every process on that console: the loop (its SIGINT handler releases the
+    // card) and the tab's PowerShell (which waits for node, then keeps the tab open).
+    public static int SendCtrlC(int pid)
+    {
+        FreeConsole();
+        if (!AttachConsole((uint)pid)) return 2;
+        SetConsoleCtrlHandler(IntPtr.Zero, true);   // ignore the event in this helper
+        bool ok = GenerateConsoleCtrlEvent(0, 0);
+        System.Threading.Thread.Sleep(300);
+        FreeConsole();
+        return ok ? 0 : 3;
+    }
+}
+
+// Command-line entry point used by agent workflows (e.g. a supervisor handing a
+// session off when its context fills up). Runs in its own short-lived process, so it
+// works whether or not the launcher window is open; it builds the same tab a tile
+// click would (same account choice, env scrub, prompt escaping, oversize prompt files).
+static class SessionRequest
+{
+    public static int Run(string[] args)
+    {
+        string project = null, provider = "claude", model = "", title = "", prompt = null, promptFile = null;
+        bool goal = false;
+        try
+        {
+            for (int i = 1; i < args.Length; i++)
+            {
+                string a = args[i];
+                Func<string> next = () => {
+                    if (i + 1 >= args.Length) throw new ArgumentException(a + " needs a value");
+                    return args[++i];
+                };
+                if (a == "--project") project = next();
+                else if (a == "--provider") provider = next().ToLowerInvariant();
+                else if (a == "--model") model = next();
+                else if (a == "--title") title = next();
+                else if (a == "--prompt") prompt = next();
+                else if (a == "--prompt-file") promptFile = next();
+                else if (a == "--goal") goal = true;
+                else throw new ArgumentException("unknown option " + a);
+            }
+            if (string.IsNullOrWhiteSpace(project)) throw new ArgumentException("--project is required");
+            if (provider != "claude" && provider != "codex") throw new ArgumentException("--provider must be claude or codex");
+            if (prompt != null && promptFile != null) throw new ArgumentException("use --prompt or --prompt-file, not both");
+            if (promptFile != null)
+            {
+                if (!File.Exists(promptFile)) throw new ArgumentException("prompt file not found: " + promptFile);
+                prompt = File.ReadAllText(promptFile, Encoding.UTF8);
+            }
+            if (string.IsNullOrWhiteSpace(prompt)) throw new ArgumentException("a prompt is required (--prompt or --prompt-file)");
+            if (goal && provider != "codex") throw new ArgumentException("--goal is for --provider codex only");
+            if (model.Length > 0 && !CatalogIO.ValidId(model)) throw new ArgumentException("not a valid model id: " + model);
+        }
+        catch (ArgumentException ex) { return Report(2, "ERROR " + ex.Message); }
+
+        try
+        {
+            var form = new LauncherForm();
+            string err = form.OpenSessionFromRequest(project, provider == "codex" ? "Codex" : "Claude",
+                model, title, prompt.Trim(), goal);
+            return err == null ? Report(0, "OK opened " + provider + " session for " + project
+                                      + (title.Length > 0 ? " in tab \"" + title + "\"" : ""))
+                               : Report(err.StartsWith("project") ? 2 : 3, "ERROR " + err);
+        }
+        catch (Exception ex) { return Report(3, "ERROR " + ex.Message); }
+    }
+
+    static int Report(int code, string line)
+    {
+        try { Console.Out.WriteLine(line); Console.Out.Flush(); } catch { }   // no console: exit code still tells
+        try
+        {
+            string log = Path.Combine(Path.GetTempPath(), "DevLauncher", "session-requests.log");
+            Directory.CreateDirectory(Path.GetDirectoryName(log));
+            File.AppendAllText(log, DateTime.UtcNow.ToString("u") + "  exit=" + code + "  " + line + Environment.NewLine);
+        }
+        catch { }
+        return code;
+    }
+}
+
 static class Program
 {
     [STAThread]
-    static void Main()
+    static int Main(string[] args)
     {
+        // Helper mode used by the agent loop Stop button: attach to the loop's
+        // console and send it Ctrl+C, so the loop's own handler releases its card.
+        // Runs in a separate short-lived process because the sender receives the
+        // event too (it is ignored here, then the process simply exits).
+        if (args.Length == 2 && args[0] == "--send-ctrl-c")
+        {
+            int pid;
+            return int.TryParse(args[1], out pid) ? AgentLoops.SendCtrlC(pid) : 1;
+        }
+        // Scripted session request (see "Open a session from a script" in CLAUDE.md):
+        //   DevLauncher.exe --open-session --project <path|name> [--provider claude|codex]
+        //       [--model <id>] [--title <tab name>] (--prompt <text> | --prompt-file <path>) [--goal]
+        // Opens one terminal tab exactly like a tile launch and exits. Prints one line
+        // ("OK ..." or "ERROR ...") to stdout; exit code 0 = opened, 2 = bad request,
+        // 3 = could not open the tab.
+        if (args.Length > 0 && args[0] == "--open-session")
+            return SessionRequest.Run(args);
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         Application.Run(new LauncherForm());
+        return 0;
     }
 }
 
@@ -1160,8 +1722,36 @@ class LauncherForm : Form
     // the dialog just to pick a model or rename the tab.
     void LaunchWithPrompt(AppEntry app)
     {
-        var opts = PromptForLaunchOptions(app.Name);
+        var opts = PromptForLaunchOptions(app.Name, app.Path, AccountFor(app));
         if (opts == null) return;                   // cancelled
+        if (opts.Supervisor) { LaunchSupervisor(app, opts); return; }
+        if (opts.AgentLoop)
+        {
+            // Board mode: the same interactive session as any other launch, given the
+            // project's board kickoff prompt (docs/process/kickoff-<agent>.md) so it works
+            // the task board on its own and Riley can still step in and type at any time.
+            string agent = opts.Provider == "Codex" ? "codex" : "claude";
+            string kickoff = Path.Combine(app.Path, "docs", "process", "kickoff-" + agent + ".md");
+            if (!File.Exists(kickoff))
+            {
+                MessageBox.Show(app.Name + " has no board kickoff prompt for " + agent + " (" + kickoff + ").", "Board agent loop");
+                return;
+            }
+            string text;
+            try { text = File.ReadAllText(kickoff); }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Could not read " + kickoff + ":\n" + ex.Message, "Board agent loop");
+                return;
+            }
+            text = text.Replace("{{STOP_RULE}}", opts.AgentLoopContinuous
+                ? "until there is nothing left you can take"
+                : "for exactly one card, then stop and report");
+            if (opts.Prompt.Length > 0) text += "\n\nExtra instructions from Riley for this session: " + opts.Prompt;
+            opts.Prompt = text;
+            if (opts.Provider == "Codex") opts.CodexGoal = true;
+            if (opts.TabTitle.Length == 0) opts.TabTitle = app.Name + " board " + agent;
+        }
         string prompt = opts.Prompt.Length > 0 ? opts.Prompt : app.Prompt;
 
         // Lead-ins are prepended to the prompt TEXT (last one added ends up first),
@@ -1174,10 +1764,10 @@ class LauncherForm : Form
         // plans + delegates to Opus rather than implementing everything itself.
         // Prepended first so it sits directly in front of the task prompt.
         if (opts.Provider == "Claude"
-            && (opts.Model == "claude-fable-5" || opts.Model == "claude-fable-5-1"))
+            && Regex.IsMatch(opts.Model, @"^(claude-)?fable($|-)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
             prompt = FableOrchestratorPreamble + prompt;
         if (opts.Provider == "Codex"
-            && (opts.Model == "gpt-6.2-astra" || opts.Model == "gpt-6-astra"))
+            && opts.Model.EndsWith("-astra", StringComparison.OrdinalIgnoreCase))
             prompt = AstraOrchestratorPreamble + prompt;
         // Executive-style communication rule. Sits after CLAUDE.md/handoff and
         // before the Fable rule in the final text (prepended here, before those).
@@ -1194,7 +1784,8 @@ class LauncherForm : Form
         // Skip the CLAUDE.md prepend if the prompt already mentions CLAUDE.md (the
         // default prompts do) so it doesn't stutter.
         if (opts.ReadClaudeMd
-            && prompt.IndexOf("CLAUDE.md", StringComparison.OrdinalIgnoreCase) < 0)
+            && prompt.IndexOf("CLAUDE.md", StringComparison.OrdinalIgnoreCase) < 0
+            && prompt.IndexOf("AGENTS.md", StringComparison.OrdinalIgnoreCase) < 0)
             prompt = "Read CLAUDE.md first. " + prompt;
         // Elephant Goldfish brainstorm: the skill is user-invoke-only
         // (disable-model-invocation), so it must be a real slash command at
@@ -1214,6 +1805,205 @@ class LauncherForm : Form
         Launch(oneOff);
     }
 
+    // Scripted session request (DevLauncher.exe --open-session, see SessionRequest).
+    // The project is a folder path or a tile/folder name under C:\Dev. The prompt goes
+    // through verbatim: the caller (a supervisor's handoff) writes the whole prompt.
+    public string OpenSessionFromRequest(string project, string provider, string model,
+                                         string title, string prompt, bool goal)
+    {
+        AppEntry app = null;
+        string full = null;
+        // A bare name (no slash or drive) means a tile/folder under C:\Dev, never a folder
+        // relative to the caller's working directory.
+        bool looksLikePath = project.IndexOfAny(new[] { '\\', '/', ':' }) >= 0;
+        try { if (looksLikePath && Directory.Exists(project)) full = Path.GetFullPath(project).TrimEnd('\\'); } catch { }
+        if (full != null)
+            app = allApps.FirstOrDefault(x => x.Path.TrimEnd('\\').Equals(full, StringComparison.OrdinalIgnoreCase))
+                  ?? new AppEntry { Name = Path.GetFileName(full), Path = full };
+        else
+            app = allApps.FirstOrDefault(x => x.Name.Equals(project, StringComparison.OrdinalIgnoreCase)
+                                           || Path.GetFileName(x.Path).Equals(project, StringComparison.OrdinalIgnoreCase));
+        if (app == null || !Directory.Exists(app.Path)) return "project not found: " + project;
+        bool codexGoal = goal && provider == "Codex";
+        return Launch(new AppEntry {
+            Name = app.Name, Path = app.Path,
+            Prompt = codexGoal ? CodexGoalPreamble + prompt : prompt,
+            Provider = provider, Model = model ?? "", TabTitle = title ?? "",
+            CodexGoal = codexGoal }, true);
+    }
+
+    // "Start agent supervisor": the project's own long-running workflow driver,
+    //   node script/supervisor.mjs --agent claude|codex|both
+    // in a visible tab of its OWN Windows Terminal window (named per project, see
+    // AgentLoops.SupervisorWindow), in the project folder, kept open after it ends.
+    // Only one per project: if one is running, its window is brought to the front
+    // instead. Same node/lock/close-guard pattern as LaunchAgentLoop below, so Stop
+    // (Ctrl+C) and closing the tab both reach the supervisor's own SIGINT handler.
+    // The tab also gets DEVLAUNCHER_EXE so the supervisor can open handoff sessions.
+    void LaunchSupervisor(AppEntry app, LaunchOptions opts)
+    {
+        if (!AgentLoops.SupervisorAvailable(app.Path))
+        {
+            MessageBox.Show(app.Name + " has no agent supervisor (script/supervisor.mjs).", "Agent supervisor");
+            return;
+        }
+        var running = AgentLoops.FindSupervisor(app.Path);
+        if (running != null)
+        {
+            if (!running.External && AgentLoops.FocusWindow(running.Window)) return;   // take me to it
+            MessageBox.Show(running.External
+                ? "The " + app.Name + " supervisor is already running in a terminal that Dev Launcher did not open "
+                  + "(node process " + running.Pid + "). Not starting a second one."
+                : "The " + app.Name + " supervisor is already running in the tab \"" + running.Tab + "\". Not starting a second one.",
+                "Agent supervisor already running", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        RecordUsage(app.Name);
+        string agents = opts.SupervisorAgents;
+        string title = opts.TabTitle.Length > 0 ? opts.TabTitle : app.Name + " supervisor " + agents;
+        string window = AgentLoops.SupervisorWindow(app.Path);
+        string shown = "node script/supervisor.mjs --agent " + agents;
+        string guard = new Uri(AgentLoops.EnsureCloseGuard()).AbsoluteUri;
+        string lockFile = AgentLoops.LockPath(app.Path, "supervisor");
+        try { AgentLoops.WritePending(app.Path, "supervisor", title, window, agents); } catch { }
+
+        string envScrub =
+            "foreach ($__v in @(Get-ChildItem Env:).Name) { if ($__v -like 'CLAUDE*') "
+            + "{ Remove-Item ('Env:' + $__v) -ErrorAction SilentlyContinue } }; "
+            + "Remove-Item Env:NO_COLOR, Env:FORCE_COLOR -ErrorAction SilentlyContinue; "
+            + "$env:DEVLAUNCHER_EXE = '" + PsSingleQuote(Application.ExecutablePath) + "'; ";
+        if (agents != "codex" && AccountFor(app) == SecondCli)
+            envScrub += "$env:CLAUDE_CONFIG_DIR = Join-Path $env:USERPROFILE '.claude-ba'; ";
+
+        string t = PsSingleQuote(title);
+        string inner = "$Host.UI.RawUI.WindowTitle = '" + t + "'; "
+            + "Set-Location -LiteralPath '" + PsSingleQuote(app.Path) + "'; "
+            + envScrub
+            + "$__lock = '" + PsSingleQuote(lockFile) + "'; "
+            + "Write-Host '> " + shown + "' -ForegroundColor Cyan; "
+            + "try { $__p = Start-Process -FilePath node -NoNewWindow -PassThru -ErrorAction Stop -ArgumentList "
+            +   "@('--import', '" + PsSingleQuote(guard) + "', 'script/supervisor.mjs', '--agent', '" + agents + "') } "
+            + "catch { Remove-Item -LiteralPath $__lock -ErrorAction SilentlyContinue; "
+            +   "Write-Host ('Could not start the supervisor: ' + $_.Exception.Message) -ForegroundColor Red; return }; "
+            + "$null = $__p.Handle; "
+            + "[IO.File]::WriteAllLines($__lock, [string[]]@([string]$__p.Id, [string]$__p.StartTime.ToUniversalTime().Ticks, '"
+            +   t + "', '" + window + "', '" + agents + "')); "
+            + "try { $__p.WaitForExit() } finally { "
+            +   "$__p.WaitForExit(); Remove-Item -LiteralPath $__lock -ErrorAction SilentlyContinue; "
+            +   "Write-Host ''; Write-Host ('Supervisor ended (exit code ' + $__p.ExitCode + '). This tab stays open so you can read the output.') -ForegroundColor Cyan }";
+        string enc = Convert.ToBase64String(Encoding.Unicode.GetBytes(inner));
+
+        try
+        {
+            Process.Start(new ProcessStartInfo(Env.TerminalExe,
+                "-w " + window + " new-tab --title \"" + WtArg(title) + "\" --suppressApplicationTitle "
+                + "-d \"" + WtArg(app.Path) + "\" "
+                + "powershell.exe -NoExit -ExecutionPolicy Bypass -EncodedCommand " + enc)
+                { UseShellExecute = true });
+        }
+        catch
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo("powershell.exe",
+                    "-NoExit -ExecutionPolicy Bypass -EncodedCommand " + enc) { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                try { File.Delete(lockFile); } catch { }
+                MessageBox.Show("Couldn't start the supervisor for " + app.Name + ":\n" + ex.Message, "Launch error");
+            }
+        }
+    }
+
+    // "Run board agent loop": a tab in the project folder running
+    //   node script/agent-loop.mjs --agent claude|codex --once|--watch
+    // under PowerShell, kept open after the loop ends. node is started with
+    // Start-Process -NoNewWindow so it shares the tab's console (Ctrl+C and the
+    // tab-close event reach it) and so the tab learns its pid for the lock file.
+    // PowerShell then waits for node to exit, even after a Ctrl+C, so the loop can
+    // finish releasing its card before the "loop ended" line is printed.
+    void LaunchAgentLoop(AppEntry app, LaunchOptions opts)
+    {
+        string agent = opts.Provider == "Codex" ? "codex" : "claude";
+        if (!AgentLoops.Available(app.Path))
+        {
+            MessageBox.Show(app.Name + " has no agent loop (script/agent-loop.mjs).", "Agent loop");
+            return;
+        }
+        var running = AgentLoops.Find(app.Path, agent);
+        if (running != null)
+        {
+            string msg = running.External
+                ? "A " + agent + " agent loop is already running for " + app.Name + " in a terminal that Dev Launcher "
+                  + "did not open (node process " + running.Pid + ").\n\nNot starting a second one. Stop it from "
+                  + "its own terminal with Ctrl+C."
+                : "A " + agent + " agent loop is already running for " + app.Name + " in the terminal tab \""
+                  + running.Tab + "\"" + (running.Starting ? " (it is just starting)" : "") + ".\n\n"
+                  + "Not starting a second one. To stop it, close that tab or use Stop loop in the launch dialog.";
+            MessageBox.Show(msg,
+                "Agent loop already running", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        RecordUsage(app.Name);
+        string title = opts.TabTitle.Length > 0 ? opts.TabTitle : app.Name + " loop " + agent;
+        string mode = opts.AgentLoopContinuous ? "--watch" : "--once";
+        string shown = "node script/agent-loop.mjs --agent " + agent + " " + mode;
+        string guard = new Uri(AgentLoops.EnsureCloseGuard()).AbsoluteUri;   // file:///C:/...
+        string lockFile = AgentLoops.LockPath(app.Path, agent);
+        try { AgentLoops.WritePending(app.Path, agent, title); } catch { }
+
+        // Same CLAUDE*/NO_COLOR scrub as an interactive launch. A BA project points the
+        // loop's claude sessions at the second account's config dir (what claudeba does).
+        string envScrub =
+            "foreach ($__v in @(Get-ChildItem Env:).Name) { if ($__v -like 'CLAUDE*') "
+            + "{ Remove-Item ('Env:' + $__v) -ErrorAction SilentlyContinue } }; "
+            + "Remove-Item Env:NO_COLOR, Env:FORCE_COLOR -ErrorAction SilentlyContinue; ";
+        if (agent == "claude" && AccountFor(app) == SecondCli)
+            envScrub += "$env:CLAUDE_CONFIG_DIR = Join-Path $env:USERPROFILE '.claude-ba'; ";
+
+        string t = PsSingleQuote(title);
+        string inner = "$Host.UI.RawUI.WindowTitle = '" + t + "'; "
+            + "Set-Location -LiteralPath '" + PsSingleQuote(app.Path) + "'; "
+            + envScrub
+            + "$__lock = '" + PsSingleQuote(lockFile) + "'; "
+            + "Write-Host '> " + shown + "' -ForegroundColor Cyan; "
+            + "try { $__p = Start-Process -FilePath node -NoNewWindow -PassThru -ErrorAction Stop -ArgumentList "
+            +   "@('--import', '" + PsSingleQuote(guard) + "', 'script/agent-loop.mjs', '--agent', '" + agent + "', '" + mode + "') } "
+            + "catch { Remove-Item -LiteralPath $__lock -ErrorAction SilentlyContinue; "
+            +   "Write-Host ('Could not start the agent loop: ' + $_.Exception.Message) -ForegroundColor Red; return }; "
+            + "$null = $__p.Handle; "
+            + "[IO.File]::WriteAllLines($__lock, [string[]]@([string]$__p.Id, [string]$__p.StartTime.ToUniversalTime().Ticks, '" + t + "')); "
+            + "try { $__p.WaitForExit() } finally { "
+            +   "$__p.WaitForExit(); Remove-Item -LiteralPath $__lock -ErrorAction SilentlyContinue; "
+            +   "Write-Host ''; Write-Host ('Agent loop ended (exit code ' + $__p.ExitCode + '). This tab stays open so you can read the output.') -ForegroundColor Cyan }";
+        string enc = Convert.ToBase64String(Encoding.Unicode.GetBytes(inner));
+
+        try
+        {
+            Process.Start(new ProcessStartInfo(Env.TerminalExe,
+                "-w 0 new-tab --title \"" + WtArg(title) + "\" --suppressApplicationTitle "
+                + "-d \"" + WtArg(app.Path) + "\" "
+                + "powershell.exe -NoExit -ExecutionPolicy Bypass -EncodedCommand " + enc)
+                { UseShellExecute = true });
+        }
+        catch
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo("powershell.exe",
+                    "-NoExit -ExecutionPolicy Bypass -EncodedCommand " + enc) { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                try { File.Delete(lockFile); } catch { }
+                MessageBox.Show("Couldn't start the agent loop for " + app.Name + ":\n" + ex.Message, "Launch error");
+            }
+        }
+    }
+
     static readonly string[] ProviderLabels = { "Claude", "Codex" };
 
     // Codex treats a startup argument as a user message. Its /goal command is
@@ -1227,21 +2017,13 @@ class LauncherForm : Form
     // Slash command for the Elephant Goldfish Model brainstorm skill (egm plugin).
     const string EgmBrainstormCmd = "/egm:egm-brainstorm";
 
-    // Claude model choices offered in the launch dialog. Labels are what's shown;
-    // ids are passed to `claude --model`. Empty id = no flag (CLI default).
-    static readonly string[] ClaudeModelLabels = {
-        "Default model", "Opus 5.5", "Opus 5", "Opus 4.8", "Fable 5.1", "Fable 5", "Sonnet 5", "Haiku 4.5" };
-    static readonly string[] ClaudeModelIds = {
-        "", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-fable-5-1", "claude-fable-5", "claude-sonnet-5", "claude-haiku-4-5" };
-
-    // Codex model choices checked against `codex debug models` on 2026-12-08.
-    // Includes current visible models and retained legacy picks. ids go to `codex -m`.
-    static readonly string[] CodexModelLabels = {
-        "6.2 Astra", "6.2 Sol", "6.1 Terra", "6.1 Sol", "6 Astra", "6 Sol", "6 Luna",
-        "5.6 Sol", "5.6 Terra", "5.6 Luna", "5.3 Codex Spark", "5.5" };
-    static readonly string[] CodexModelIds = {
-        "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna",
-        "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.3-codex-spark", "gpt-5.5" };
+    class ModelPickerState
+    {
+        public List<KeyValuePair<string, string>> Models;
+        public string SelectedId;
+        public string Status = "";
+        public bool Refreshing;
+    }
 
     // Prepended to the prompt when Fable is the selected model (see LaunchWithPrompt).
     // Fable runs as orchestrator/planner/reviewer and delegates real work to Opus.
@@ -1315,14 +2097,14 @@ class LauncherForm : Form
 
     // Modal launch dialog: model dropdown, optional tab name, multiline prompt.
     // Returns null if cancelled.
-    static LaunchOptions PromptForLaunchOptions(string appName)
+    static LaunchOptions PromptForLaunchOptions(string appName, string appPath, string claudeCli)
     {
         using (var dlg = new Form())
         {
             dlg.Text = "Launch " + appName;
             dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
             dlg.StartPosition = FormStartPosition.CenterParent;
-            dlg.ClientSize = new Size(640, 596);
+            dlg.ClientSize = new Size(640, 690);
             dlg.MaximizeBox = false; dlg.MinimizeBox = false;
             dlg.BackColor = ColorTranslator.FromHtml("#0A0F1E");
 
@@ -1339,25 +2121,26 @@ class LauncherForm : Form
                 Location = new Point(24, 52), Size = new Size(592, 2),
                 BackColor = ColorTranslator.FromHtml("#155E75") };
 
-            var providerLabel = SectionLabel("PROVIDER", 24, 70);
+            var providerLabel = SectionLabel("PROVIDER", 24, 65);
             var providerBox = new ComboBox {
-                Location = new Point(24, 90), Size = new Size(134, 30),
+                Name = "provider", Location = new Point(24, 83), Size = new Size(102, 30),
                 DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat,
                 BackColor = fieldBack, ForeColor = fieldFore,
                 Font = new Font("Segoe UI", 10.5F) };
             providerBox.Items.AddRange(ProviderLabels);
             providerBox.SelectedIndex = 0;
 
-            var modelLabel = SectionLabel("MODEL", 176, 70);
+            var modelLabel = SectionLabel("MODEL", 138, 65);
             var modelBox = new ComboBox {
-                Location = new Point(176, 90), Size = new Size(128, 30),
+                Name = "model", Location = new Point(138, 83), Size = new Size(144, 30),
+                DropDownWidth = 300,
                 DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat,
                 BackColor = fieldBack, ForeColor = fieldFore,
                 Font = new Font("Segoe UI", 10.5F) };
 
-            var tabLabel = SectionLabel("TAB NAME  ·  OPTIONAL", 324, 70);
+            var tabLabel = SectionLabel("TAB NAME  ·  OPTIONAL", 424, 65);
             var tabBox = new TextBox {
-                Location = new Point(324, 92), Size = new Size(292, 28),
+                Location = new Point(424, 84), Size = new Size(192, 28),
                 BackColor = fieldBack, ForeColor = fieldFore,
                 BorderStyle = BorderStyle.FixedSingle,
                 Font = new Font("Segoe UI", 10.5F) };
@@ -1381,7 +2164,6 @@ class LauncherForm : Form
                 ForeColor = ColorTranslator.FromHtml("#64748B"),
                 Font = new Font("Segoe UI", 9F), BackColor = Color.Transparent };
             loopCheck.CheckedChanged += (s, e) => loopBox.Enabled = loopCheck.Checked;
-
             var goalCheck = new CheckBox {
                 Text = "Work until the goal is complete", AutoSize = true,
                 Location = loopCheck.Location, Visible = false,
@@ -1422,10 +2204,10 @@ class LauncherForm : Form
                 ForeColor = ColorTranslator.FromHtml("#F0ABFC"), BackColor = Color.Transparent,
                 Font = new Font("Segoe UI", 9.5F), Cursor = Cursors.Hand };
 
-            var prUrlLabel = SectionLabel("PR URL", 24, 202);
+            var prUrlLabel = SectionLabel("PR URL", 24, 296);
             prUrlLabel.Visible = false;
             var prUrlBox = new TextBox {
-                Location = new Point(24, 222), Size = new Size(592, 28),
+                Location = new Point(24, 316), Size = new Size(592, 28),
                 Visible = false,
                 BackColor = fieldBack, ForeColor = fieldFore,
                 BorderStyle = BorderStyle.FixedSingle,
@@ -1439,26 +2221,140 @@ class LauncherForm : Form
                 if (approveDeployCheck.Checked) prUrlBox.Focus();
             };
 
-            Action refreshModels = () => {
-                bool codex = providerBox.SelectedItem != null
-                    && providerBox.SelectedItem.ToString() == "Codex";
+            // Board agent loop: runs script/agent-loop.mjs instead of an interactive agent.
+            // Only offered when the project has that script. The checkbox sits in a tight
+            // panel because a disabled control gets no mouse events, so the "no agent loop"
+            // tooltip is hung on the panel (which receives them) as well.
+            bool loopAvailable = AgentLoops.Available(appPath);
+            var dlgTip = new ToolTip();
+            var agentLoopPanel = new Panel {
+                Location = new Point(24, 194), Size = new Size(170, 24), BackColor = Color.Transparent };
+            var agentLoopCheck = new CheckBox {
+                Text = "Run board agent loop", AutoSize = true, Location = new Point(0, 2),
+                Enabled = loopAvailable,
+                ForeColor = ColorTranslator.FromHtml("#86EFAC"), BackColor = Color.Transparent,
+                Font = new Font("Segoe UI", 9.5F), Cursor = Cursors.Hand };
+            agentLoopPanel.Controls.Add(agentLoopCheck);
+            if (!loopAvailable)
+            {
+                dlgTip.SetToolTip(agentLoopPanel, "This project has no agent loop.");
+                dlgTip.SetToolTip(agentLoopCheck, "This project has no agent loop.");
+            }
+            var oneCardRadio = new RadioButton {
+                Text = "One card (test)", AutoSize = true, Checked = true, Visible = false,
+                Location = new Point(204, 196),
+                ForeColor = fieldFore, BackColor = Color.Transparent,
+                Font = new Font("Segoe UI", 9.5F), Cursor = Cursors.Hand };
+            var continuousRadio = new RadioButton {
+                Text = "Continuous", AutoSize = true, Visible = false,
+                Location = new Point(330, 196),
+                ForeColor = fieldFore, BackColor = Color.Transparent,
+                Font = new Font("Segoe UI", 9.5F), Cursor = Cursors.Hand };
+            var loopNote = new Label {
+                Text = "You can type in the session at any time; it keeps working the board between your messages.",
+                AutoSize = true, Location = new Point(24, 252), Visible = false,
+                ForeColor = ColorTranslator.FromHtml("#94A3B8"),
+                Font = new Font("Segoe UI", 9F), BackColor = Color.Transparent };
+            var loopRunning = new Label {
+                Location = new Point(24, 272), Size = new Size(486, 36), Visible = false,
+                ForeColor = ColorTranslator.FromHtml("#FBBF24"), AutoEllipsis = true,
+                Font = new Font("Segoe UI", 9F), BackColor = Color.Transparent };
+            var stopLoop = MakeDialogButton("■  Stop loop", ColorTranslator.FromHtml("#B91C1C"), DialogResult.None);
+            stopLoop.Location = new Point(516, 252); stopLoop.Size = new Size(100, 30);
+            stopLoop.Font = new Font("Segoe UI Semibold", 9F);
+            stopLoop.Visible = false;
+            dlgTip.SetToolTip(stopLoop, "Sends Ctrl+C so the loop releases its card, then it exits.");
+
+            // Agent supervisor: starts script/supervisor.mjs (the project's own workflow
+            // driver) instead of a session. Same disabled-checkbox tooltip trick as above.
+            bool supAvailable = AgentLoops.SupervisorAvailable(appPath);
+            var supPanel = new Panel {
+                Location = new Point(24, 222), Size = new Size(170, 24), BackColor = Color.Transparent };
+            var supCheck = new CheckBox {
+                Text = "Start agent supervisor", AutoSize = true, Location = new Point(0, 2),
+                Enabled = supAvailable,
+                ForeColor = ColorTranslator.FromHtml("#C4B5FD"), BackColor = Color.Transparent,
+                Font = new Font("Segoe UI", 9.5F), Cursor = Cursors.Hand };
+            supPanel.Controls.Add(supCheck);
+            if (!supAvailable)
+            {
+                string why = "This project has no agent supervisor (script/supervisor.mjs).";
+                dlgTip.SetToolTip(supPanel, why); dlgTip.SetToolTip(supCheck, why);
+            }
+            Func<string, int, RadioButton> supRadio = (text, x) => new RadioButton {
+                Text = text, AutoSize = true, Visible = false, Location = new Point(x, 224),
+                ForeColor = fieldFore, BackColor = Color.Transparent,
+                Font = new Font("Segoe UI", 9.5F), Cursor = Cursors.Hand };
+            var supClaude = supRadio("Claude", 204);
+            var supCodex = supRadio("Codex", 284);
+            var supBoth = supRadio("Both", 360);
+            supBoth.Checked = true;
+            Action applyLoopState = null;   // assigned below, once every control exists
+
+            var refreshButton = MakeDialogButton("Refresh models", ColorTranslator.FromHtml("#155E75"), DialogResult.None);
+            refreshButton.Name = "refreshModels";
+            refreshButton.Location = new Point(290, 81);
+            refreshButton.Size = new Size(122, 29);
+            var catalogStatus = new Label {
+                Name = "modelStatus", Location = new Point(24, 112), Size = new Size(592, 19),
+                ForeColor = fieldFore, BackColor = Color.Transparent,
+                Font = new Font("Segoe UI", 9F), AutoEllipsis = true };
+            var claudeState = new ModelPickerState();
+            var codexState = new ModelPickerState();
+            ModelPickerState current = null;
+            Action showModels = () => {
+                bool codex = (string)providerBox.SelectedItem == "Codex";
+                current = codex ? codexState : claudeState;
+                if (current.Models == null)
+                    current.Models = codex ? CodexCatalog.Load() : ClaudeCatalog.Load(claudeCli);
                 modelBox.BeginUpdate();
                 modelBox.Items.Clear();
-                modelBox.Items.AddRange(codex ? CodexModelLabels : ClaudeModelLabels);
-                modelBox.SelectedIndex = 0;
+                foreach (var entry in current.Models) modelBox.Items.Add(entry.Value);
+                int selected = current.Models.FindIndex(entry => String.Equals(entry.Key, current.SelectedId, StringComparison.OrdinalIgnoreCase));
+                if (codex && selected < 0)
+                    selected = current.Models.FindIndex(entry => entry.Key == "gpt-6.2-astra");
+                modelBox.SelectedIndex = Math.Max(0, selected);
                 modelBox.EndUpdate();
+                refreshButton.Enabled = !current.Refreshing;
+                catalogStatus.Text = current.Status;
                 loopCheck.Visible = loopBox.Visible = minLabel.Visible = !codex;
                 goalCheck.Visible = codex;
-                loopBox.Enabled = !codex && loopCheck.Checked;
-                minLabel.Enabled = !codex;
                 egmCheck.Enabled = !codex;
+                loopBox.Enabled = !codex && loopCheck.Checked;
+                if (applyLoopState != null) applyLoopState();
             };
-            providerBox.SelectedIndexChanged += (s, e) => refreshModels();
-            refreshModels();
+            modelBox.SelectedIndexChanged += (s, e) => {
+                if (modelBox.SelectedIndex >= 0)
+                    current.SelectedId = current.Models[modelBox.SelectedIndex].Key;
+            };
+            refreshButton.Click += async (s, e) => {
+                var refreshing = current;
+                bool codex = refreshing == codexState;
+                refreshing.Refreshing = true;
+                refreshButton.Enabled = false;
+                catalogStatus.Text = refreshing.Status = "Checking " + providerBox.Text + " for available models...";
+                try
+                {
+                    refreshing.Models = await System.Threading.Tasks.Task.Run(() =>
+                        codex ? CodexCatalog.Refresh() : ClaudeCatalog.Refresh(claudeCli));
+                    refreshing.Status = "Updated. " + refreshing.Models.Count(entry => entry.Key.Length > 0) + " models in the list.";
+                }
+                catch (Exception ex)
+                {
+                    refreshing.Status = "Refresh failed. Your list is unchanged. " + ex.Message;
+                }
+                finally
+                {
+                    refreshing.Refreshing = false;
+                    if (refreshing == current && !dlg.IsDisposed && !dlg.Disposing) showModels();
+                }
+            };
+            providerBox.SelectedIndexChanged += (s, e) => showModels();
+            showModels();
 
-            var promptLabel = SectionLabel("INITIAL PROMPT", 24, 266);
+            var promptLabel = SectionLabel("INITIAL PROMPT", 24, 360);
             var box = new TextBox {
-                Location = new Point(24, 286), Size = new Size(592, 230),
+                Location = new Point(24, 380), Size = new Size(592, 230),
                 Multiline = true, AcceptsReturn = true, WordWrap = true,
                 ScrollBars = ScrollBars.Vertical,
                 // 0 = no length cap (a multiline TextBox otherwise defaults to 32767
@@ -1473,14 +2369,129 @@ class LauncherForm : Form
                 Text = "Leave the prompt empty to launch with this project's default prompt.",
                 ForeColor = ColorTranslator.FromHtml("#64748B"),
                 Font = new Font("Segoe UI", 8.5F), AutoSize = true,
-                Location = new Point(24, 524), BackColor = Color.Transparent };
+                Location = new Point(24, 618), BackColor = Color.Transparent };
+
+            // Board mode (interactive session + kickoff prompt): the prompt add-ons are
+            // greyed out and do not apply (see the return below); the model picker and the
+            // prompt box (as extra instructions) stay usable. Supervisor mode greys out
+            // everything but the tab name, because the supervisor picks its own models.
+            System.Windows.Forms.Timer stopPoll = null;
+            bool goalForced = false, goalBefore = false;
+            applyLoopState = () => {
+                bool sup = supCheck.Checked && supCheck.Enabled;
+                if (sup)
+                {
+                    // The supervisor chooses its own models, prompts and roles, so every
+                    // session option is greyed out; only the tab name still applies.
+                    if (agentLoopCheck.Checked) agentLoopCheck.Checked = false;
+                    agentLoopCheck.Enabled = false;
+                    oneCardRadio.Visible = continuousRadio.Visible = false;
+                    supClaude.Visible = supCodex.Visible = supBoth.Visible = true;
+                    providerBox.Enabled = modelBox.Enabled = refreshButton.Enabled = false;
+                    catalogStatus.Text = "Models are chosen by the supervisor.";
+                    loopCheck.Enabled = loopBox.Enabled = goalCheck.Enabled = egmCheck.Enabled = false;
+                    claudeMdCheck.Enabled = simpleCheck.Enabled = handoffCheck.Enabled = approveDeployCheck.Enabled = false;
+                    prUrlBox.Enabled = false;
+                    prUrlLabel.Visible = prUrlBox.Visible = false;
+                    box.Enabled = promptLabel.Enabled = false;
+                    promptLabel.Text = "INITIAL PROMPT (NOT USED BY THE SUPERVISOR)";
+                    var srun = AgentLoops.FindSupervisor(appPath);
+                    loopNote.Text = "Runs node script/supervisor.mjs in its own terminal window. It picks models, prompts and roles itself.";
+                    loopNote.Visible = true;
+                    if (srun != null)
+                        loopRunning.Text = "The supervisor is already running"
+                            + (srun.Agents.Length > 0 ? " (" + srun.Agents + ")" : "")
+                            + (srun.External ? " outside Dev Launcher (node process " + srun.Pid + "). Stop it from its own terminal."
+                               : " in tab \"" + srun.Tab + "\"" + (srun.Starting ? " (starting)." : ". Start takes you to it."));
+                    else if (stopPoll == null) loopRunning.Text = "";
+                    loopRunning.Visible = loopRunning.Text.Length > 0;
+                    stopLoop.Text = "■  Stop";
+                    stopLoop.Visible = srun != null && !srun.Starting && !srun.External;
+                    hint.Text = srun == null ? "Start opens the supervisor. Come back here to Stop it (Ctrl+C, so it can release its card)."
+                              : srun.External ? "This supervisor was started outside Dev Launcher; stop it from its own terminal."
+                              : "Start brings its window to the front. Stop sends Ctrl+C, so it can finish or release its card.";
+                    return;
+                }
+                supClaude.Visible = supCodex.Visible = supBoth.Visible = false;
+                providerBox.Enabled = true;
+                agentLoopCheck.Enabled = loopAvailable;
+                loopNote.Text = "You can type in the session at any time; it keeps working the board between your messages.";
+                stopLoop.Text = "■  Stop loop";
+                goalCheck.Enabled = true;
+                bool on = agentLoopCheck.Checked && agentLoopCheck.Enabled;
+                bool codex = (string)providerBox.SelectedItem == "Codex";
+                oneCardRadio.Visible = continuousRadio.Visible = loopNote.Visible = on;
+                box.Enabled = promptLabel.Enabled = true;
+                promptLabel.Text = on ? "EXTRA INSTRUCTIONS (OPTIONAL)" : "INITIAL PROMPT";
+                handoffCheck.Enabled = approveDeployCheck.Enabled = !on;
+                // Board mode ticks goal mode for Codex; give back the earlier tick when it ends.
+                if (on && codex && !goalForced) { goalBefore = goalCheck.Checked; goalForced = true; goalCheck.Checked = true; }
+                else if (!(on && codex) && goalForced) { goalForced = false; goalCheck.Checked = goalBefore; }
+                goalCheck.Enabled = !on;
+                prUrlBox.Enabled = !on;
+                prUrlLabel.Visible = prUrlBox.Visible = !on && approveDeployCheck.Checked;
+                loopCheck.Enabled = claudeMdCheck.Enabled = simpleCheck.Enabled = !on;
+                loopBox.Enabled = !on && !codex && loopCheck.Checked;
+                egmCheck.Enabled = !on && !codex;
+                modelBox.Enabled = true;
+                refreshButton.Enabled = current != null && !current.Refreshing;
+                catalogStatus.Text = current != null ? current.Status : "";
+                hint.Text = on ? "Start opens a normal " + (codex ? "codex" : "claude") + " session that works the board on its own "
+                                 + "(docs/process/kickoff-" + (codex ? "codex" : "claude") + ".md), "
+                                 + (continuousRadio.Checked ? "card after card until none is left. " : "one card, then it stops. ")
+                                 + "Type extra instructions above, for example which areas to skip."
+                               : "Leave the prompt empty to launch with this project's default prompt.";
+                var run = (AgentLoops.Running)null;
+                if (run != null)
+                {
+                    loopRunning.Text = "A " + (codex ? "codex" : "claude") + " loop is already running"
+                        + (run.External ? " outside Dev Launcher (node process " + run.Pid + "). Stop it from its own terminal."
+                           : " in tab \"" + run.Tab + "\"" + (run.Starting ? " (starting)." : "."));
+                }
+                else if (stopPoll == null) loopRunning.Text = "";
+                loopRunning.Visible = on && loopRunning.Text.Length > 0;
+                stopLoop.Visible = on && run != null && !run.Starting && !run.External;
+            };
+            agentLoopCheck.CheckedChanged += (s, e) => applyLoopState();
+            supCheck.CheckedChanged += (s, e) => applyLoopState();
+            continuousRadio.CheckedChanged += (s, e) => applyLoopState();
+            stopLoop.Click += (s, e) => {
+                bool supMode = supCheck.Checked && supCheck.Enabled;
+                string agent = (string)providerBox.SelectedItem == "Codex" ? "codex" : "claude";
+                Func<AgentLoops.Running> find = () => supMode ? AgentLoops.FindSupervisor(appPath) : AgentLoops.Find(appPath, agent);
+                string what = supMode ? "supervisor" : "loop";
+                var run = find();
+                if (run == null || run.Starting || run.External) { applyLoopState(); return; }
+                string err = AgentLoops.RequestStop(run.Pid);
+                if (err != null) { loopRunning.Text = "Could not send Ctrl+C: " + err; loopRunning.Visible = true; return; }
+                loopRunning.Text = "Ctrl+C sent. Waiting for the " + what + " to finish or release its card and exit...";
+                stopLoop.Visible = false;
+                int waited = 0;
+                if (stopPoll != null) stopPoll.Dispose();
+                stopPoll = new System.Windows.Forms.Timer { Interval = 1000 };
+                stopPoll.Tick += (s2, e2) => {
+                    waited++;
+                    var still = find();
+                    if (still == null || waited >= 60)
+                    {
+                        stopPoll.Stop(); stopPoll.Dispose(); stopPoll = null;
+                        applyLoopState();   // first, so it does not wipe the message below
+                        loopRunning.Text = still == null ? "The " + what + " stopped. Its tab stays open with the output."
+                            : "The " + what + " is still running after 60 seconds. Check its tab.";
+                        loopRunning.Visible = true;
+                    }
+                };
+                stopPoll.Start();
+            };
+            dlg.FormClosed += (s, e) => { if (stopPoll != null) stopPoll.Dispose(); dlgTip.Dispose(); };
+            applyLoopState();
 
             var start = MakeDialogButton("▶  START", ColorTranslator.FromHtml("#0891B2"),
                 DialogResult.OK);
-            start.Location = new Point(386, 546); start.Size = new Size(128, 36);
+            start.Location = new Point(386, 640); start.Size = new Size(128, 36);
             var cancel = MakeDialogButton("CANCEL", ColorTranslator.FromHtml("#1E293B"),
                 DialogResult.Cancel);
-            cancel.Location = new Point(524, 546); cancel.Size = new Size(92, 36);
+            cancel.Location = new Point(524, 640); cancel.Size = new Size(92, 36);
 
             dlg.Controls.Add(header);
             dlg.Controls.Add(divider);
@@ -1488,17 +2499,29 @@ class LauncherForm : Form
             dlg.Controls.Add(providerBox);
             dlg.Controls.Add(modelLabel);
             dlg.Controls.Add(modelBox);
+            dlg.Controls.Add(refreshButton);
+            dlg.Controls.Add(catalogStatus);
             dlg.Controls.Add(tabLabel);
             dlg.Controls.Add(tabBox);
             dlg.Controls.Add(loopCheck);
             dlg.Controls.Add(loopBox);
-            dlg.Controls.Add(goalCheck);
             dlg.Controls.Add(minLabel);
+            dlg.Controls.Add(goalCheck);
             dlg.Controls.Add(claudeMdCheck);
             dlg.Controls.Add(simpleCheck);
             dlg.Controls.Add(handoffCheck);
             dlg.Controls.Add(approveDeployCheck);
             dlg.Controls.Add(egmCheck);
+            dlg.Controls.Add(agentLoopPanel);
+            dlg.Controls.Add(supPanel);
+            dlg.Controls.Add(supClaude);
+            dlg.Controls.Add(supCodex);
+            dlg.Controls.Add(supBoth);
+            dlg.Controls.Add(oneCardRadio);
+            dlg.Controls.Add(continuousRadio);
+            dlg.Controls.Add(loopNote);
+            dlg.Controls.Add(loopRunning);
+            dlg.Controls.Add(stopLoop);
             dlg.Controls.Add(prUrlLabel);
             dlg.Controls.Add(prUrlBox);
             dlg.Controls.Add(promptLabel);
@@ -1516,18 +2539,22 @@ class LauncherForm : Form
             return new LaunchOptions {
                 Prompt = box.Text.Trim(),
                 Provider = pickedCodex ? "Codex" : "Claude",
-                Model = pickedCodex
-                    ? CodexModelIds[modelBox.SelectedIndex]
-                    : ClaudeModelIds[modelBox.SelectedIndex],
+                Model = current.SelectedId,
                 TabTitle = tabBox.Text.Trim(),
                 PrUrl = prUrlBox.Text.Trim(),
-                ReadClaudeMd = claudeMdCheck.Checked,
-                Handoff = handoffCheck.Checked,
-                ApproveDeployPr = approveDeployCheck.Checked,
-                SimpleComm = simpleCheck.Checked,
-                EgmBrainstorm = !pickedCodex && egmCheck.Checked,
+                // A greyed-out option is off, whatever its tick says (board mode greys
+                // these but leaves the ticks, so they would otherwise still apply).
+                ReadClaudeMd = claudeMdCheck.Enabled && claudeMdCheck.Checked,
+                Handoff = handoffCheck.Enabled && handoffCheck.Checked,
+                ApproveDeployPr = approveDeployCheck.Enabled && approveDeployCheck.Checked,
+                SimpleComm = simpleCheck.Enabled && simpleCheck.Checked,
                 CodexGoal = pickedCodex && goalCheck.Checked,
-                LoopMinutes = !pickedCodex && loopCheck.Checked ? (int)loopBox.Value : 0 };
+                EgmBrainstorm = !pickedCodex && egmCheck.Enabled && egmCheck.Checked,
+                LoopMinutes = !pickedCodex && loopCheck.Enabled && loopCheck.Checked ? (int)loopBox.Value : 0,
+                AgentLoop = agentLoopCheck.Enabled && agentLoopCheck.Checked,
+                AgentLoopContinuous = continuousRadio.Checked,
+                Supervisor = supCheck.Enabled && supCheck.Checked,
+                SupervisorAgents = supClaude.Checked ? "claude" : supCodex.Checked ? "codex" : "both" };
         }
     }
 
@@ -1575,6 +2602,14 @@ class LauncherForm : Form
     // The prompt is the ONLY field passed to claude.exe as a native argument, so it needs
     // BOTH layers: native-arg escaping (for claude.exe) then single-quote escaping (for the
     // PowerShell -EncodedCommand script that wraps it).
+    // A title or folder for wt.exe: argv-escaped, and `;` escaped as `\;` because Windows
+    // Terminal splits its own command line on `;` (even inside quotes) into separate
+    // commands. Checked against wt 1.25: --title "semi\; test" shows "semi; test".
+    static string WtArg(string s)
+    {
+        return WinArgInner(s).Replace(";", "\\;");
+    }
+
     static string PsPromptArg(string s)
     {
         if (s == null) return "";
@@ -1612,7 +2647,9 @@ class LauncherForm : Form
         return AccountFor(a) + claudeModel;
     }
 
-    void Launch(AppEntry a)
+    // Returns null when the tab was started, else the reason (quiet = no message box,
+    // used by scripted session requests).
+    string Launch(AppEntry a, bool quiet = false)
     {
         RecordUsage(a.Name);
 
@@ -1710,9 +2747,9 @@ class LauncherForm : Form
         // Prefer Windows Terminal (named, suppressed-title tab); fall back to PowerShell.
         try
         {
-            var psi = new ProcessStartInfo("wt.exe",
-                "-w 0 new-tab --title \"" + WinArgInner(title) + "\" --suppressApplicationTitle "
-                + "-d \"" + a.Path + "\" "
+            var psi = new ProcessStartInfo(Env.TerminalExe,
+                "-w 0 new-tab --title \"" + WtArg(title) + "\" --suppressApplicationTitle "
+                + "-d \"" + WtArg(a.Path) + "\" "
                 + "powershell.exe -NoExit -ExecutionPolicy Bypass -EncodedCommand " + enc)
             { UseShellExecute = true };
             Process.Start(psi);
@@ -1728,9 +2765,11 @@ class LauncherForm : Form
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Couldn't launch " + a.Name + ":\n" + ex.Message, "Launch error");
+                if (!quiet) MessageBox.Show("Couldn't launch " + a.Name + ":\n" + ex.Message, "Launch error");
+                return ex.Message;
             }
         }
+        return null;
     }
 }
 

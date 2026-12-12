@@ -9,3 +9,9 @@ C:\Dev\aithena-call-cadence
 C:\Dev\aithena-llm
 C:\Dev\sys-admin
 C:\Dev\insellerate-mcp
+C:\Dev\aithena-pitch-and-compare
+C:\Dev\ins-support-docs
+C:\Dev\master-orchestrator
+C:\Dev\ins.app-ask-aithena
+C:\Dev\launcher
+C:\Dev\ins-claude-optimization

@@ -8,7 +8,7 @@ a prompt telling it to auto-start the app. The launch dialog can also start Code
 | File | Role |
 |------|------|
 | `DevLauncher.exe` | The app. A standalone .NET WinForms exe — **the window belongs to this exe** (this is why it pins to the taskbar correctly). Built from `DevLauncher.cs`. |
-| `DevLauncher.cs` | Source for the exe. UI + tile launch logic. |
+| `DevLauncher.cs` | Source for the exe. UI + tile launch logic. Also two helper modes: `--send-ctrl-c <pid>` (Stop button) and `--open-session ...` (scripted session requests, see below). |
 | `apps.txt` | **Prompt overrides only** (no longer the tile list). Every folder under `C:\Dev` gets a tile automatically; an entry here (matched by path) overrides that tile's display name and initial prompt. Folders without an entry use the folder name + a generic default prompt. |
 | `recent.txt` | Auto-written on every launch (`name|ticks` per line). No longer drives startup ordering (tiles sort by folder modified date); a launch still moves its tile to the front for the current session. Safe to delete. |
 | `favorites.txt` | Starred folder paths, one per line. Written when a tile's ★ button is toggled. Starred projects show as pills in a favorites bar under the header, ordered by folder modified date. Safe to delete (nothing starred). |
@@ -42,6 +42,8 @@ wt.exe -w 0 new-tab --title "<name>" --suppressApplicationTitle -d "<path>" powe
 `--suppressApplicationTitle` locks the tab name so `claude` can't overwrite it.
 If `wt.exe` isn't available it falls back to a plain `powershell.exe` window.
 
+The board agent loop option uses its own launch path (`LaunchAgentLoop`, see below).
+
 Codex launches use the same `wt.exe` / PowerShell terminal path, with the agent
 command changed to `codex --dangerously-bypass-approvals-and-sandbox
 -m <model> -- <prompt>`.
@@ -49,14 +51,16 @@ command changed to `codex --dangerously-bypass-approvals-and-sandbox
 ## Launch dialog (the ✎ button)
 The ✎ button on tiles/pills opens a launch dialog with these fields:
 - **Provider dropdown** - Claude by default, or Codex.
-- **Model dropdown** — Default / Opus 5.5 / Opus 5 / Opus 4.8 / Fable 5.1 / Fable 5 / Sonnet 5 / Haiku 4.5.
-  Non-default picks add `--model <id>` to the claude command (ids in the
-  `ClaudeModelIds` array in `DevLauncher.cs` — update there when models change).
-  When Codex is selected, the dropdown offers 6.2 Astra / 6.2 Sol / 6.1 Terra /
-  6.1 Sol / 6 Astra / 6 Sol / 6 Luna / 5.6 Luna, plus retained legacy picks
-  5.6 Sol / 5.6 Terra / 5.3 Codex Spark / 5.5, passed as `codex -m <id>`.
-  Current models were checked against `codex debug models` on 2026-12-08.
-  Both Astra versions prepend an orchestration rule like Fable, but for Codex sub-agents.
+- **Model dropdown** - Select Claude or Codex, then **Refresh models** to load
+  the choices reported by that provider. For Claude, refresh uses the project's
+  selected account (A or BA). The launcher remembers the last successful list
+  separately for Codex and each Claude account. If refresh fails, the previous
+  choices remain available. A first launch can use the built-in choices offline.
+  Claude's **Default model** lets Claude choose. An explicit selection passes
+  the corresponding model ID to the provider. Codex also offers Astra 6.3
+  (`gpt-6.3-astra`) even when Codex does not advertise it. Account access
+  determines which models can run. Astra and Fable selections include their
+  respective instructions for planning, delegating and reviewing work.
 - **Tab name (optional)** — overrides the terminal tab/window title for this
   launch only; empty = project name (current behavior).
 - **Loop every N min (checkbox + numeric)** — wraps the final prompt as
@@ -93,6 +97,134 @@ The ✎ button on tiles/pills opens a launch dialog with these fields:
   body to the file, so the skill still starts.
 - **Prompt (multiline)** — empty falls back to the project's default prompt,
   so the dialog can be used just to pick a model or rename the tab.
+- **Run board agent loop (checkbox, default OFF, Claude and Codex)** - see "Board agent loop" below.
+- **Start agent supervisor (checkbox, default OFF)** - see "Agent supervisor" below.
+
+## Agent supervisor (launch dialog checkbox, 2026-12-12)
+For projects with `script\supervisor.mjs` (the project's own long-running workflow driver;
+cura is getting one). The **Start agent supervisor** checkbox in the launch dialog (under
+"Run board agent loop") is greyed out with the tooltip "This project has no agent supervisor"
+otherwise. Checked, it shows **Claude / Codex / Both** (default Both) and greys out every other
+option (provider, model, Refresh, loop, goal, CLAUDE.md, Simple com, Handoff, Approve PR,
+Elephant Goldfish, board loop, prompt), because the supervisor picks its own models, prompts
+and roles. Only Tab name still applies.
+- **Start** (`LaunchSupervisor`) runs `node script/supervisor.mjs --agent claude|codex|both`
+  in the project folder, in a tab of its OWN Windows Terminal window named
+  `devlauncher-supervisor-<project>-<hash of the path>` (`AgentLoops.SupervisorWindow`). Default tab title
+  `<project> supervisor <agents>`. Same pattern as the old headless loop: PowerShell starts node
+  with `Start-Process -NoNewWindow`, writes the lock, waits, prints "Supervisor ended (exit
+  code N)" and the tab stays open. The tab gets `DEVLAUNCHER_EXE` (path of this exe) so the
+  supervisor can open sessions (below), the usual `CLAUDE*` scrub, and `CLAUDE_CONFIG_DIR=~\.claude-ba`
+  for a BA project unless the agents are codex only.
+- **One supervisor per project, whatever its agents** (`AgentLoops.FindSupervisor`): lock file
+  `%TEMP%\DevLauncher\loops\<path>-supervisor.lock` (pid / start ticks / tab / window / agents),
+  plus the PEB scan for a `<project>\script\supervisor.mjs` node started elsewhere. Start while
+  one runs **brings its window to the front** (`wt -w <window> focus-tab -t 0`) instead of starting
+  another; an outside-started one gets a message naming its node pid. The dialog says "already
+  running ... Start takes you to it".
+- **Stop** (red button in the dialog while it runs) = Ctrl+C via `DevLauncher.exe --send-ctrl-c
+  <pid>`, never a kill, so the supervisor's SIGINT handler can finish or release its card.
+  Closing the tab maps to SIGINT too (close-guard preload). Ctrl+C reaches every process on that
+  console, so the supervisor's child agents get it as well.
+- **Contract for the project's supervisor**: accept `--agent claude|codex|both`; on SIGINT,
+  release or finish its current card(s) and exit within a few seconds (Windows allows ~5 s
+  after a tab close); print progress to stdout (it is the tab Riley watches).
+- Tested 2026-12-12 with a stand-in supervisor (cura has none yet): start, second start focuses
+  the window (no duplicate), Stop -> SIGINT -> "card released, exit 0", lock cleared.
+
+## Open a session from a script (`--open-session`, 2026-12-12)
+Any script on this machine (e.g. a supervisor handing off when a session's context fills up)
+can ask for a new session tab by running the exe in helper mode. It works whether or not the
+launcher window is open (a short-lived process builds the same tab a tile click would: same
+account A/BA choice, env scrub, prompt escaping and oversize-prompt files) and then exits.
+```
+DevLauncher.exe --open-session --project <folder path or tile/folder name>
+    [--provider claude|codex]   (default claude)
+    [--model <id>]              (claude --model / codex -m; omit for the CLI default)
+    [--title <tab name>]        (default: project name)
+    --prompt <text> | --prompt-file <path to UTF-8 file>
+    [--goal]                    (codex only: start in goal mode)
+```
+- Prints one line to stdout, `OK opened ...` or `ERROR <reason>`. Exit code **0** opened,
+  **2** bad request (missing prompt, unknown project, bad provider), **3** the tab could not be
+  started. Every request is also appended to `%TEMP%\DevLauncher\session-requests.log`.
+- `--project` with a slash or drive is a folder path; a bare name matches a tile name or a
+  folder name under `C:\Dev`. `--model` must be a plain id (letters, digits, `.`, `_`, `-`).
+- The prompt is sent verbatim (no CLAUDE.md / Simple com lead-ins): the caller writes the whole
+  handoff prompt. Prefer `--prompt-file` for handoffs (any size, no quoting worries).
+- Opens in the most recent Windows Terminal window (`-w 0`), like a tile click.
+- Node usage (what the cura supervisor should call; `DEVLAUNCHER_EXE` is set in a supervisor
+  tab started by the launcher, the fallback covers a supervisor started by hand):
+```js
+import { spawnSync } from "node:child_process";
+const exe = process.env.DEVLAUNCHER_EXE || "C:\\Dev\\launcher\\DevLauncher.exe";
+const r = spawnSync(exe, ["--open-session", "--project", process.cwd(), "--provider", "claude",
+  "--model", "opus", "--title", "cura T341 handoff", "--prompt-file", handoffPath],
+  { encoding: "utf8", timeout: 60_000 });
+if (r.status !== 0) throw new Error(`launcher refused: ${r.stdout.trim()}`);
+```
+- Tested 2026-12-12 against cura: claude (`--model sonnet`, 3,056-char prompt file with quotes,
+  apostrophes, `&` and `|`) and codex (`-m gpt-6.2-sol`, project given by name) both opened with
+  the right title, model and intact prompt; missing prompt and unknown project returned exit 2.
+
+## Launch details added 2026-12-12
+- Board mode greys out the prompt add-ons (Loop, Elephant Goldfish, Read CLAUDE.md, Simple com,
+  Handoff, Approve PR) and a greyed option never applies, even if it was ticked before board
+  mode was switched on (fixed 2026-12-12; earlier builds still applied them). Codex goal mode is
+  ticked for board mode and the earlier tick comes back when board mode is switched off.
+- A tab title or folder containing `;` is escaped as `\;` for `wt.exe` (`WtArg`): Windows
+  Terminal splits its command line on `;`, even inside quotes.
+- Tests: set `DEVLAUNCHER_WT_EXE` (process environment) to a fake terminal exe that records its
+  command line; every tab launch then goes there instead of Windows Terminal (`Env.TerminalExe`).
+  `wt.exe` resolves through its App Paths registry entry, so a fake on PATH is NOT picked up.
+
+## Board agent loop (launch dialog checkbox, 2026-12-12)
+**Changed the same afternoon (Riley):** the checkbox no longer runs the headless
+`script/agent-loop.mjs`. It opens a NORMAL interactive session (same tab, same
+`Launch()` path as every other launch) so Riley can type into it at any time, and gives
+it the project's board kickoff prompt: `docs/process/kickoff-claude.md` or
+`docs/process/kickoff-codex.md` (handled in `LaunchWithPrompt`). `{{STOP_RULE}}` in that
+file becomes "for exactly one card, then stop and report" (**One card**) or "until there is
+nothing left you can take" (**Continuous**). The prompt box stays enabled as **EXTRA
+INSTRUCTIONS (OPTIONAL)** and is appended as "Extra instructions from Riley for this
+session: ...". The model picker stays enabled (Codex: Astra 6.3 works interactively, which
+the headless `codex exec` on CLI 0.167.1 refuses). Codex gets goal mode ticked automatically.
+Default tab title "<project> board <agent>". A missing kickoff file shows a message box.
+`LaunchAgentLoop`, the lock files and Stop loop are still in the source but unused by the
+dialog now. The paragraphs below describe the earlier headless behaviour.
+
+
+For projects with `script\agent-loop.mjs` (cura today). The checkbox is greyed out with the
+tooltip "This project has no agent loop." otherwise (the tooltip sits on a wrapper panel,
+because a disabled WinForms control gets no mouse events). Checked, it shows **One card
+(test)** (default, `--once`) / **Continuous** (`--watch`), disables the prompt box and every
+prompt-shaping option (Work until goal, Handoff, Approve and Deploy PR, plus Loop every,
+Elephant Goldfish, Read CLAUDE.md, Simple com, which would do nothing), and keeps Tab name.
+- **Model picker is disabled** ("Models are set by the loop's role configuration."). The loop
+  does take `--model`, but it sets the whole card session, not the planner/reviewer roles:
+  for Claude those are subagents pinned in the project's `.claude/agents/*.md` (opus/sonnet),
+  for Codex one `codex exec` runs every stage. Riley asked for per-role only, so not passed.
+- **Start** (`LaunchAgentLoop`) opens a `wt` tab titled `<project> loop claude|codex` (or the
+  Tab name) running PowerShell: `Start-Process node -NoNewWindow -PassThru` with
+  `script/agent-loop.mjs --agent <a> --once|--watch`, then `WaitForExit()` in try/finally, so
+  the tab stays open (`-NoExit`) and prints "Agent loop ended (exit code N)". Same `CLAUDE*`
+  env scrub as a normal launch; a BA project gets `CLAUDE_CONFIG_DIR=~\.claude-ba` (the loop
+  spawns plain `claude`, so the `claudeba` profile function would not apply).
+- **One loop per project + provider** (`AgentLoops.Find`): (1) lock file
+  `%TEMP%\DevLauncher\loops\<path>-<agent>.lock` = node pid / UTC start ticks / tab title
+  ("pending" for 60s right after Start); valid only while that exact node process lives.
+  (2) Loops started anywhere else: every `node.exe` command line + working folder is read
+  from its PEB (`ReadProcessStrings`) and matched to `<project>\script\agent-loop.mjs --agent <a>`.
+  A second Start is refused with a message naming the tab (or the outside node pid).
+- **Stopping is always Ctrl+C, never a kill** (the loop's SIGINT handler releases its card):
+  - **Stop loop** button (in the dialog when a launcher-started loop is running) runs
+    `DevLauncher.exe --send-ctrl-c <nodePid>` (helper mode in `Program.Main`: AttachConsole +
+    GenerateConsoleCtrlEvent). Not offered for outside loops, whose console may be shared.
+  - **Closing the tab** sends CTRL_CLOSE, which Node reports as SIGHUP, which the loop ignores.
+    So node starts with `--import %TEMP%\DevLauncher\loops\close-guard.mjs` (written by the
+    launcher, outside the project) mapping SIGHUP to the loop's own SIGINT handler. Windows
+    allows about 5 s after CTRL_CLOSE; a release (two `board.mjs` calls) takes well under 1 s.
+  - Tested with a fake loop (Stop and tab close both ran the full release) and live on cura.
 
 Prompt composition order matters and is fixed in `LaunchWithPrompt()`:
 `/loop <N>m /egm:egm-brainstorm Read CLAUDE.md first. Use the last available handoff… <Simple-com rule> <Fable rule> <prompt>` —

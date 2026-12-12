@@ -1,5 +1,11 @@
 # Local, environment-specific config & secrets — never commit.
 .env
+codex-models.json
+codex-models.json.*.tmp
+claude-models.json
+claude-models.json.*.tmp
+claudeba-models.json
+claudeba-models.json.*.tmp
 
 # 🧩 Logic Apps launcher caches (rebuilt by the ↻ REPULL button).
 logic-apps.txt

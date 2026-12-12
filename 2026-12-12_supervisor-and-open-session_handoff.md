@@ -27,3 +27,15 @@ Riley's goal: start one thing per project from the launcher and the project's au
 
 ## Suggested next prompt
 "cura now has script/supervisor.mjs. From Dev Launcher start it for Both, confirm a second Start focuses it, have it hand off a session via DevLauncher.exe --open-session, then Stop it and confirm its card was released."
+
+## Follow-up the same day: review, fixes, one commit
+Riley asked for a fresh review of ALL uncommitted launcher work (this session's plus ~800 earlier lines from other sessions), fixes, a full retest, and one commit pushed.
+- Reviewer (fresh agent, read-only) found 4 bugs + loose ends. Fixed:
+  1. Board mode greyed out the prompt add-ons but they still applied (Simple com, Read CLAUDE.md, and any Loop / Elephant Goldfish / Handoff / Approve PR ticked beforehand). Greyed now means off.
+  2. Codex "Work until the goal is complete" stayed ticked after leaving board mode; the earlier tick is restored.
+  3. A `;` in a tab title or folder split the Windows Terminal command; escaped as `\;` (`WtArg`), checked against real wt 1.25.
+  4. An unreadable kickoff file crashed the launcher; now a message box.
+  5. Also: stale comments, supervisor hint text, SupervisorAgents default "both", `--open-session --model` validated, a bare `--project` name is never treated as a relative folder, supervisor window name includes a path hash (no collisions).
+- Added `DEVLAUNCHER_WT_EXE` test switch (`Env.TerminalExe`): wt.exe resolves via its App Paths registry entry, so a fake on PATH is ignored. One early test run therefore opened a real tab in a scratch folder (its claude was closed straight away; the empty tab may still be open).
+- Retest (all pass): 10 launch-option scenarios captured through a fake terminal (tile, defaults, tricky quoting + loop + handoff + egm, model, approve PR, Codex Astra 6.3 + goal, Codex plain, Fable, 2.9k and 38k prompts), quote/backslash/curly-apostrophe escaping, 4 fix scenarios, `--open-session` validation, supervisor start / no duplicate / Stop with the real terminal, every window opens (launcher, folder viewer, Logic Apps, Token Manager, Databricks), real model refresh for Codex, Claude A and Claude BA (~1 s each).
+- Open questions for Riley are in the final report of this session (board mode and Simple com, Codex default model, dead headless-loop code, offline Claude model list).

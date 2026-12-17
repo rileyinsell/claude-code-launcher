@@ -2083,7 +2083,7 @@ class LauncherForm : Form
             dlg.Text = "Launch " + appName;
             dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
             dlg.StartPosition = FormStartPosition.CenterParent;
-            dlg.ClientSize = new Size(640, 690);
+            dlg.ClientSize = new Size(640, 730);
             dlg.MaximizeBox = false; dlg.MinimizeBox = false;
             dlg.BackColor = ColorTranslator.FromHtml("#0A0F1E");
 
@@ -2334,7 +2334,7 @@ class LauncherForm : Form
 
             var promptLabel = SectionLabel("INITIAL PROMPT", 24, 360);
             var box = new TextBox {
-                Location = new Point(24, 380), Size = new Size(592, 230),
+                Location = new Point(24, 464), Size = new Size(592, 186),
                 Multiline = true, AcceptsReturn = true, WordWrap = true,
                 ScrollBars = ScrollBars.Vertical,
                 // 0 = no length cap (a multiline TextBox otherwise defaults to 32767
@@ -2345,11 +2345,14 @@ class LauncherForm : Form
                 BorderStyle = BorderStyle.FixedSingle,
                 Font = new Font("Consolas", 10.5F) };
 
+            // 🎤 Talk instead of type: the words land in the prompt box at the cursor.
+            var talk = new DictationBar(box, new Point(24, 380)) { Name = "talk" };
+
             var hint = new Label {
                 Text = "Leave the prompt empty to launch with this project's default prompt.",
                 ForeColor = ColorTranslator.FromHtml("#64748B"),
                 Font = new Font("Segoe UI", 8.5F), AutoSize = true,
-                Location = new Point(24, 618), BackColor = Color.Transparent };
+                Location = new Point(24, 658), BackColor = Color.Transparent };
 
             // Board mode (interactive session + kickoff prompt): the prompt add-ons are
             // greyed out and do not apply (see the return below); the model picker and the
@@ -2374,6 +2377,7 @@ class LauncherForm : Form
                     prUrlBox.Enabled = false;
                     prUrlLabel.Visible = prUrlBox.Visible = false;
                     box.Enabled = promptLabel.Enabled = false;
+                    talk.Enabled = talk.Unfinished;   // never strand a recording that is running
                     promptLabel.Text = "INITIAL PROMPT (NOT USED BY THE SUPERVISOR)";
                     var srun = Supervisors.Find(appPath);
                     loopNote.Text = "Runs node script/supervisor.mjs in its own terminal window. It picks models, prompts and roles itself.";
@@ -2399,7 +2403,7 @@ class LauncherForm : Form
                 bool on = agentLoopCheck.Checked && agentLoopCheck.Enabled;
                 bool codex = (string)providerBox.SelectedItem == "Codex";
                 oneCardRadio.Visible = continuousRadio.Visible = loopNote.Visible = on;
-                box.Enabled = promptLabel.Enabled = true;
+                box.Enabled = promptLabel.Enabled = talk.Enabled = true;
                 promptLabel.Text = on ? "EXTRA INSTRUCTIONS (OPTIONAL)" : "INITIAL PROMPT";
                 handoffCheck.Enabled = approveDeployCheck.Enabled = !on;
                 // Board mode ticks goal mode for Codex; give back the earlier tick when it ends.
@@ -2453,10 +2457,10 @@ class LauncherForm : Form
 
             var start = MakeDialogButton("▶  START", ColorTranslator.FromHtml("#0891B2"),
                 DialogResult.OK);
-            start.Location = new Point(386, 640); start.Size = new Size(128, 36);
+            start.Location = new Point(386, 680); start.Size = new Size(128, 36);
             var cancel = MakeDialogButton("CANCEL", ColorTranslator.FromHtml("#1E293B"),
                 DialogResult.Cancel);
-            cancel.Location = new Point(524, 640); cancel.Size = new Size(92, 36);
+            cancel.Location = new Point(524, 680); cancel.Size = new Size(92, 36);
 
             dlg.Controls.Add(header);
             dlg.Controls.Add(divider);
@@ -2490,6 +2494,7 @@ class LauncherForm : Form
             dlg.Controls.Add(prUrlLabel);
             dlg.Controls.Add(prUrlBox);
             dlg.Controls.Add(promptLabel);
+            dlg.Controls.Add(talk);
             dlg.Controls.Add(box);
             dlg.Controls.Add(hint);
             dlg.Controls.Add(start);
@@ -2497,6 +2502,21 @@ class LauncherForm : Form
             // Enter inside the box makes a newline (multiline); Start is clicked explicitly.
             dlg.CancelButton = cancel;
             dlg.ActiveControl = box;   // start typing the prompt immediately
+            // Never lose speech: START while talking puts the words in the prompt first and
+            // then launches; leaving with an unfinished recording asks.
+            dlg.FormClosing += (s, e) => {
+                if (!talk.Unfinished) return;
+                bool launching = dlg.DialogResult == DialogResult.OK;
+                if (launching && !talk.Failed)
+                {
+                    e.Cancel = true;
+                    talk.FinishThen(() => dlg.DialogResult = DialogResult.OK);
+                    return;
+                }
+                if (MessageBox.Show(dlg, "Your recording has not been turned into text yet. "
+                        + (launching ? "Launch without it?" : "Close and lose it?"), "Launch",
+                        MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) e.Cancel = true;
+            };
 
             if (dlg.ShowDialog() != DialogResult.OK) return null;
             bool pickedCodex = providerBox.SelectedItem != null
@@ -5249,6 +5269,603 @@ class LogicAppsForm : Form
             ForeColor = Color.White, BackColor = back,
             FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand,
             Font = new Font("Segoe UI Semibold", 9.5F) };
+        b.FlatAppearance.BorderSize = 0;
+        b.FlatAppearance.MouseOverBackColor = ControlPaint.Light(back, 0.25f);
+        return b;
+    }
+}
+
+// Microphone capture through the Windows waveIn API: 16 kHz, mono, 16-bit (what
+// Whisper works in, so nothing is gained by recording more). A background thread
+// collects 40 ms buffers, keeps the audio in memory and publishes one loudness
+// level (0..1) per buffer for the sound wave. Nothing is written to disk.
+class MicRecorder
+{
+    public const int Rate = 16000, BytesPerSec = Rate * 2;
+    const int BufBytes = BytesPerSec / 25;   // 40 ms
+    const int BufCount = 16;                 // 640 ms of slack if the thread is delayed
+    const int DoneFlag = 1;                  // WHDR_DONE
+
+    [StructLayout(LayoutKind.Sequential, Pack = 2)]
+    struct WaveFormat
+    {
+        public ushort Tag, Channels; public uint Rate, AvgBytes;
+        public ushort BlockAlign, Bits, Extra;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct WaveHdr
+    {
+        public IntPtr Data; public uint Length, Recorded; public IntPtr User;
+        public uint Flags, Loops; public IntPtr Next, Reserved;
+    }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct WaveInCaps
+    {
+        public ushort Mid, Pid; public uint Version;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Name;
+        public uint Formats; public ushort Channels, Reserved;
+    }
+    [DllImport("winmm.dll")] static extern int waveInGetNumDevs();
+    [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
+    static extern int waveInGetDevCapsW(IntPtr id, out WaveInCaps caps, int size);
+    [DllImport("winmm.dll")]
+    static extern int waveInOpen(out IntPtr h, int id, ref WaveFormat f, IntPtr callback, IntPtr inst, int flags);
+    [DllImport("winmm.dll")] static extern int waveInPrepareHeader(IntPtr h, IntPtr hdr, int size);
+    [DllImport("winmm.dll")] static extern int waveInUnprepareHeader(IntPtr h, IntPtr hdr, int size);
+    [DllImport("winmm.dll")] static extern int waveInAddBuffer(IntPtr h, IntPtr hdr, int size);
+    [DllImport("winmm.dll")] static extern int waveInStart(IntPtr h);
+    [DllImport("winmm.dll")] static extern int waveInReset(IntPtr h);
+    [DllImport("winmm.dll")] static extern int waveInClose(IntPtr h);
+
+    static readonly int HdrSize = Marshal.SizeOf(typeof(WaveHdr));
+    static readonly int FlagsAt = (int)Marshal.OffsetOf(typeof(WaveHdr), "Flags");
+    static readonly int RecordedAt = (int)Marshal.OffsetOf(typeof(WaveHdr), "Recorded");
+
+    readonly object gate = new object();
+    readonly MemoryStream audio = new MemoryStream();
+    readonly Queue<float> levels = new Queue<float>();
+    readonly System.Threading.AutoResetEvent ready = new System.Threading.AutoResetEvent(false);
+    System.Threading.Thread thread;
+    volatile bool stop;
+    IntPtr handle;
+    DateTime lastData;
+
+    // Names in device order; the index is the waveIn device id.
+    public static List<string> Devices()
+    {
+        var list = new List<string>();
+        int n = waveInGetNumDevs();
+        for (int i = 0; i < n; i++)
+        {
+            WaveInCaps c;
+            bool ok = waveInGetDevCapsW((IntPtr)i, out c, Marshal.SizeOf(typeof(WaveInCaps))) == 0;
+            list.Add(ok ? c.Name.Trim() : "Microphone " + (i + 1));
+        }
+        return list;
+    }
+
+    // Null when recording started, otherwise a plain-English reason. device -1 = Windows default.
+    public string Start(int device)
+    {
+        if (waveInGetNumDevs() == 0) return "No microphone found. Plug one in and try again.";
+        var f = new WaveFormat { Tag = 1, Channels = 1, Rate = Rate, AvgBytes = BytesPerSec, BlockAlign = 2, Bits = 16 };
+        int rc = waveInOpen(out handle, device, ref f, ready.SafeWaitHandle.DangerousGetHandle(),
+            IntPtr.Zero, 0x00050000 /* CALLBACK_EVENT */);
+        if (rc != 0)
+            return (rc == 4 ? "That microphone is in use by another program."
+                : "Windows would not open the microphone (code " + rc + ").")
+                + " Check Windows Settings, Privacy, Microphone, or pick another one.";
+        lastData = DateTime.UtcNow;
+        thread = new System.Threading.Thread(Pump) {
+            IsBackground = true, Priority = System.Threading.ThreadPriority.AboveNormal };
+        thread.Start();
+        return null;
+    }
+
+    void Pump()
+    {
+        var hdrs = new IntPtr[BufCount];
+        for (int i = 0; i < BufCount; i++)
+        {
+            hdrs[i] = Marshal.AllocHGlobal(HdrSize + BufBytes);
+            Marshal.StructureToPtr(new WaveHdr { Data = hdrs[i] + HdrSize, Length = BufBytes }, hdrs[i], false);
+            waveInPrepareHeader(handle, hdrs[i], HdrSize);
+            waveInAddBuffer(handle, hdrs[i], HdrSize);
+        }
+        waveInStart(handle);
+        int next = 0;   // buffers complete in the order they were queued
+        while (!stop)
+        {
+            ready.WaitOne(100);
+            while (!stop && (Marshal.ReadInt32(hdrs[next], FlagsAt) & DoneFlag) != 0)
+            {
+                Take(hdrs[next]);
+                waveInAddBuffer(handle, hdrs[next], HdrSize);
+                next = (next + 1) % BufCount;
+            }
+        }
+        // Reset hands back every queued buffer, so the last syllable is kept.
+        waveInReset(handle);
+        for (int i = 0; i < BufCount; i++)
+        {
+            IntPtr h = hdrs[(next + i) % BufCount];
+            if ((Marshal.ReadInt32(h, FlagsAt) & DoneFlag) != 0) Take(h);
+            // Free only what Windows has let go of; a leak beats a crash.
+            if (waveInUnprepareHeader(handle, h, HdrSize) == 0) Marshal.FreeHGlobal(h);
+        }
+        waveInClose(handle);
+    }
+
+    void Take(IntPtr hdr)
+    {
+        int n = Marshal.ReadInt32(hdr, RecordedAt);
+        if (n <= 0) return;
+        var b = new byte[n];
+        Marshal.Copy(hdr + HdrSize, b, 0, n);
+        float level = Level(b, 0, n);
+        lock (gate)
+        {
+            audio.Write(b, 0, n);
+            levels.Enqueue(level);
+            lastData = DateTime.UtcNow;
+        }
+    }
+
+    // Loudness on a decibel scale, because that is how ears work: 0 = -55 dB or
+    // quieter (a silent room), 1 = -8 dB or louder (close, loud speech).
+    public static float Level(byte[] pcm, int at, int count)
+    {
+        double sum = 0; int n = count / 2;
+        for (int i = 0; i < n; i++)
+        {
+            double v = BitConverter.ToInt16(pcm, at + i * 2) / 32768.0;
+            sum += v * v;
+        }
+        if (n == 0 || sum == 0) return 0;
+        double db = 10 * Math.Log10(sum / n);
+        return (float)Math.Max(0, Math.Min(1, (db + 55) / 47));
+    }
+
+    public List<float> DrainLevels()
+    {
+        lock (gate) { var l = levels.ToList(); levels.Clear(); return l; }
+    }
+
+    public double Seconds { get { lock (gate) return audio.Length / (double)BytesPerSec; } }
+
+    // True when the microphone stopped delivering sound (unplugged, or Windows took it away).
+    public bool Lost { get { lock (gate) return (DateTime.UtcNow - lastData).TotalSeconds > 3; } }
+
+    public byte[] Stop()
+    {
+        stop = true;
+        ready.Set();
+        if (thread != null) thread.Join(3000);
+        lock (gate) return audio.ToArray();
+    }
+}
+
+// The scrolling sound wave: one mirrored bar per 40 ms of sound, newest on the right.
+class WaveView : Control
+{
+    const int Step = 6, BarWidth = 4;
+    readonly List<float> bars = new List<float>();
+    public bool Live;     // recording: bright bars
+    public bool Busy;     // transcribing: a soft pulse runs across the bars
+    float phase;
+
+    public WaveView()
+    {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer
+            | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+        BackColor = ColorTranslator.FromHtml("#0D1526");
+    }
+
+    public void Add(IEnumerable<float> levels)
+    {
+        bars.AddRange(levels);
+        const int Max = 1000;   // wider than any screen needs
+        if (bars.Count > Max) bars.RemoveRange(0, bars.Count - Max);
+        Invalidate();
+    }
+
+    public void Reset() { bars.Clear(); Invalidate(); }
+    public void Pulse() { phase += 0.03f; if (phase > 1.2f) phase = -0.2f; Invalidate(); }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        float mid = Height / 2f;
+        int slots = Width / Step;
+        for (int i = 0; i < slots; i++)
+        {
+            int at = bars.Count - slots + i;
+            float v = at >= 0 ? bars[at] : 0;
+            float h = Math.Max(3f, v * (Height - 6));
+            float x = i * Step + (Width - slots * Step) / 2f + 1;
+            Color c;
+            if (Busy)
+            {
+                float near = Math.Max(0, 1 - Math.Abs(i / (float)slots - phase) * 6);
+                c = Blend(ColorTranslator.FromHtml("#164E63"), ColorTranslator.FromHtml("#A78BFA"), near);
+                h = Math.Max(h, 3 + near * 14);
+            }
+            else if (Live && at >= 0)   // quiet = teal, talking = cyan, loud = near white
+                c = v < 0.6f
+                    ? Blend(ColorTranslator.FromHtml("#155E75"), ColorTranslator.FromHtml("#22D3EE"), v / 0.6f)
+                    : Blend(ColorTranslator.FromHtml("#22D3EE"), ColorTranslator.FromHtml("#ECFEFF"), (v - 0.6f) / 0.4f);
+            else c = ColorTranslator.FromHtml("#1E3A52");
+            using (var b = new SolidBrush(c))
+            {
+                if (h <= BarWidth + 1) { g.FillEllipse(b, x, mid - 1.5f, 3, 3); continue; }
+                using (var p = LauncherForm.RoundedPath(
+                    new Rectangle((int)x, (int)(mid - h / 2), BarWidth, (int)h), BarWidth / 2))
+                    g.FillPath(b, p);
+            }
+        }
+    }
+
+    static Color Blend(Color a, Color b, float t)
+    {
+        t = Math.Max(0, Math.Min(1, t));
+        return Color.FromArgb((int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
+    }
+}
+
+// The 🎤 talk bar above the prompt box in the launch dialog: press TALK, speak, press
+// STOP, and the words are typed into the prompt at the cursor. The sound wave shows the
+// microphone is really hearing you. Audio stays in memory and goes only to OpenAI's
+// transcription API; a failed request keeps the recording so it can be retried.
+class DictationBar : Panel
+{
+    static readonly string ApiKey = Env.Get("OPENAI_API_KEY", "");
+    static readonly string Model = Env.Get("OPENAI_TRANSCRIBE_MODEL", "whisper-1");
+    const string Url = "https://api.openai.com/v1/audio/transcriptions";
+    const int ChunkSeconds = 600;        // 19 MB; the API refuses files over 25 MB
+    const int MaxSeconds = 2 * 60 * 60;  // a forgotten recording stops itself
+    const float HeardLevel = 0.25f;      // about -43 dB: above room noise, below soft speech
+    const int HeardEnough = 5;           // 0.2 s in total, so one click or bump is not "speech"
+    static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+
+    static readonly Color Red = ColorTranslator.FromHtml("#F87171"), Amber = ColorTranslator.FromHtml("#FBBF24"),
+        Green = ColorTranslator.FromHtml("#34D399"), Blue = ColorTranslator.FromHtml("#38BDF8"),
+        Dim = ColorTranslator.FromHtml("#94A3B8"), TalkBack = ColorTranslator.FromHtml("#059669"),
+        StopBack = ColorTranslator.FromHtml("#DC2626"), RetryBack = ColorTranslator.FromHtml("#B45309"),
+        BusyBack = ColorTranslator.FromHtml("#334155");
+
+    readonly TextBox target;
+    readonly Button talkBtn, discardBtn;
+    readonly WaveView wave;
+    readonly Label status;
+    readonly ComboBox micBox;
+    readonly Timer tick = new Timer { Interval = 33 };
+    MicRecorder recorder;
+    byte[] pending;         // recorded but not turned into text yet
+    bool busy;              // a transcription request is running
+    int heard;              // 40 ms slices of this recording loud enough to be speech
+    DateTime lastHeard;
+    Action whenDone;        // run once the text is in the box (START pressed while talking)
+
+    static string MicFile() { return Settings.File("transcriber-mic.txt"); }
+
+    // True while there is speech that is not in the prompt box yet.
+    public bool Unfinished { get { return recorder != null || pending != null; } }
+    // True when the last attempt failed and is waiting for TRY AGAIN or DISCARD.
+    public bool Failed { get { return pending != null && !busy; } }
+
+    public DictationBar(TextBox target, Point at)
+    {
+        this.target = target;
+        Location = at; Size = new Size(592, 78);
+        BackColor = Color.Transparent;
+
+        talkBtn = MakeButton("🎤  TALK", TalkBack, new Point(0, 0), new Size(116, 44));
+        talkBtn.Font = new Font("Segoe UI", 10.5F, FontStyle.Bold);
+        talkBtn.Click += (s, e) => {
+            if (busy) return;
+            if (recorder != null) StopRecording(null);
+            else if (pending != null) Transcribe();
+            else StartRecording();
+        };
+        wave = new WaveView { Location = new Point(124, 0), Size = new Size(468, 44) };
+        status = new Label {
+            AutoSize = false, Location = new Point(0, 48), Size = new Size(384, 30), AutoEllipsis = true,
+            TextAlign = ContentAlignment.MiddleLeft, Font = new Font("Segoe UI", 8.5F), BackColor = Color.Transparent };
+        micBox = new ComboBox {
+            Location = new Point(392, 51), Size = new Size(200, 24), DropDownWidth = 300,
+            DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat,
+            BackColor = ColorTranslator.FromHtml("#111C33"), ForeColor = ColorTranslator.FromHtml("#E2E8F0"),
+            Font = new Font("Segoe UI", 8.5F) };
+        LoadMics();
+        micBox.DropDown += (s, e) => LoadMics();   // pick up a headset plugged in later
+        micBox.SelectionChangeCommitted += (s, e) => {
+            try { File.WriteAllText(MicFile(), micBox.SelectedIndex > 0 ? (string)micBox.SelectedItem : ""); } catch { }
+        };
+        discardBtn = MakeButton("DISCARD RECORDING", ColorTranslator.FromHtml("#1E293B"), new Point(392, 50), new Size(200, 26));
+        discardBtn.Visible = false;
+        discardBtn.Click += (s, e) => {
+            pending = null;
+            wave.Reset();
+            ShowState();
+            SetStatus("Recording discarded.", Dim);
+        };
+        Controls.AddRange(new Control[] { talkBtn, wave, status, micBox, discardBtn });
+        tick.Tick += (s, e) => OnTick();
+
+        if (ApiKey.Length == 0)
+        {
+            talkBtn.Enabled = false;
+            SetStatus("To talk instead of type, set OPENAI_API_KEY in .env and restart the launcher.", Amber);
+        }
+        else SetStatus("Press Talk and speak. Your words go into the prompt below.", Dim);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            tick.Dispose();
+            if (recorder != null) { recorder.Stop(); recorder = null; }
+        }
+        base.Dispose(disposing);
+    }
+
+    // START was pressed with speech still on its way: finish it, then call `then`.
+    // `then` runs only if words arrived, so a failure never launches half a prompt.
+    public void FinishThen(Action then)
+    {
+        whenDone = then;
+        if (recorder != null) StopRecording(null);
+    }
+
+    void LoadMics()
+    {
+        string want = micBox.SelectedItem as string;
+        if (want == null) try { want = File.ReadAllText(MicFile()).Trim(); } catch { }
+        micBox.Items.Clear();
+        micBox.Items.Add("Windows default microphone");
+        foreach (string d in MicRecorder.Devices()) micBox.Items.Add(d);
+        int at = string.IsNullOrEmpty(want) ? 0 : micBox.Items.IndexOf(want);
+        micBox.SelectedIndex = Math.Max(0, at);
+    }
+
+    // Buttons for the current state. TALK is greyed, never disabled, while busy:
+    // disabling it would throw the keyboard focus somewhere else.
+    void ShowState()
+    {
+        talkBtn.Text = recorder != null ? "■  STOP" : busy ? "..." : pending != null ? "↻  TRY AGAIN" : "🎤  TALK";
+        talkBtn.BackColor = recorder != null ? StopBack : busy ? BusyBack : pending != null ? RetryBack : TalkBack;
+        talkBtn.FlatAppearance.MouseOverBackColor = ControlPaint.Light(talkBtn.BackColor, 0.25f);
+        discardBtn.Visible = Failed;
+        micBox.Visible = !Failed;
+        micBox.Enabled = recorder == null && !busy;
+        wave.Live = recorder != null;
+        wave.Busy = busy;
+        wave.Invalidate();
+        tick.Enabled = recorder != null || busy;
+    }
+
+    void StartRecording()
+    {
+        LoadMics();   // device numbers shift when something is plugged in or out
+        var r = new MicRecorder();
+        string err = r.Start(micBox.SelectedIndex - 1);
+        if (err != null) { SetStatus(err, Red); return; }
+        recorder = r;
+        whenDone = null;
+        heard = 0;
+        lastHeard = DateTime.UtcNow;
+        wave.Reset();
+        ShowState();
+        SetStatus("0:00  Listening...", Blue);
+    }
+
+    void OnTick()
+    {
+        if (recorder == null) { wave.Pulse(); return; }
+        TakeLevels();
+        double sec = recorder.Seconds;
+        if (recorder.Lost) { StopRecording("The microphone stopped responding."); return; }
+        if (sec >= MaxSeconds) { StopRecording("Reached the 2 hour limit."); return; }
+        double quiet = (DateTime.UtcNow - lastHeard).TotalSeconds;
+        string at = Clock(sec) + "  ";
+        if (heard >= HeardEnough)
+        {
+            if (quiet < 1.5) SetStatus(at + "I can hear you.", Green);
+            else SetStatus(at + "Listening... (quiet right now)", Blue);
+        }
+        else if (quiet > 3) SetStatus(at + "I can't hear anything. Muted, or the wrong microphone?", Amber);
+        else SetStatus(at + "Listening...", Blue);
+    }
+
+    void TakeLevels()
+    {
+        var levels = recorder.DrainLevels();
+        if (levels.Count == 0) return;
+        wave.Add(levels);
+        int loud = levels.Count(v => v >= HeardLevel);
+        heard += loud;
+        if (loud > 0) lastHeard = DateTime.UtcNow;
+    }
+
+    static string Clock(double sec)
+    {
+        var t = TimeSpan.FromSeconds(sec);
+        return t.TotalHours >= 1 ? t.ToString(@"h\:mm\:ss") : t.ToString(@"m\:ss");
+    }
+
+    void StopRecording(string why)
+    {
+        byte[] pcm = recorder.Stop();
+        TakeLevels();
+        recorder = null;
+        // Whisper invents sentences when given silence, so silence is never sent.
+        if (heard < HeardEnough || pcm.Length < MicRecorder.BytesPerSec / 4)
+        {
+            whenDone = null;
+            ShowState();
+            SetStatus((why == null ? "" : why + " ") + "No speech was heard, so nothing was sent.", Amber);
+            return;
+        }
+        pending = pcm;
+        Transcribe();
+    }
+
+    void Transcribe()
+    {
+        if (busy || pending == null) return;
+        byte[] pcm = pending;
+        busy = true;
+        ShowState();
+        SetStatus("Turning your speech into text...", Blue);
+        new System.Threading.Thread(() =>
+        {
+            string result = null, err = null;
+            try
+            {
+                var parts = new List<string>();
+                var cuts = Cuts(pcm);
+                for (int i = 0; i + 1 < cuts.Count; i++)
+                {
+                    if (cuts.Count > 2)
+                    {
+                        string msg = "Turning your speech into text... part " + (i + 1) + " of " + (cuts.Count - 1);
+                        try { BeginInvoke((Action)(() => SetStatus(msg, Blue))); } catch { }
+                    }
+                    string t = Send(Wav(pcm, cuts[i], cuts[i + 1] - cuts[i])).Trim();
+                    if (t.Length > 0) parts.Add(t);
+                }
+                result = string.Join(" ", parts.ToArray());
+            }
+            catch (Exception ex) { err = ex.Message; }
+            try { BeginInvoke((Action)(() => Done(result, err))); }
+            catch { }   // dialog closed meanwhile
+        }) { IsBackground = true }.Start();
+    }
+
+    void Done(string result, string err)
+    {
+        var then = whenDone;
+        whenDone = null;
+        busy = false;
+        if (err == null) pending = null;
+        ShowState();
+        if (err != null) { SetStatus("Did not work: " + err + " Your recording is kept.", Red); return; }
+        if (result.Length == 0) { SetStatus("No words were recognized.", Amber); return; }
+        Insert(result);
+        SetStatus("Done. Your words are in the prompt. Press Talk to add more.", Green);
+        if (talkBtn.Focused) target.Focus();
+        if (then != null) then();
+    }
+
+    // Types the text at the cursor (or over the selection), with a space where it would
+    // otherwise run into the words around it.
+    void Insert(string words)
+    {
+        string all = target.Text;
+        int from = target.SelectionStart, to = from + target.SelectionLength;
+        if (from > 0 && !char.IsWhiteSpace(all[from - 1])) words = " " + words;
+        if (to < all.Length && !char.IsWhiteSpace(all[to])) words += " ";
+        target.SelectedText = words.Replace("\r\n", "\n").Replace("\n", Environment.NewLine);
+    }
+
+    // Byte offsets to cut at: long recordings are split at the quietest moment in the
+    // last 30 seconds of each 10 minute piece, so a word is not chopped in half.
+    static List<int> Cuts(byte[] pcm)
+    {
+        const int Second = MicRecorder.BytesPerSec, Window = Second / 5;
+        var cuts = new List<int> { 0 };
+        int at = 0;
+        while (pcm.Length - at > ChunkSeconds * Second)
+        {
+            int end = at + ChunkSeconds * Second, best = end - Window;
+            float low = float.MaxValue;
+            for (int w = end - 30 * Second; w + Window <= end; w += Window)
+            {
+                float v = MicRecorder.Level(pcm, w, Window);
+                if (v < low) { low = v; best = w; }
+            }
+            at = best + Window / 2;
+            cuts.Add(at);
+        }
+        cuts.Add(pcm.Length);
+        return cuts;
+    }
+
+    static byte[] Wav(byte[] pcm, int at, int count)
+    {
+        var ms = new MemoryStream(count + 44);
+        var w = new BinaryWriter(ms);
+        w.Write(Encoding.ASCII.GetBytes("RIFF")); w.Write(36 + count);
+        w.Write(Encoding.ASCII.GetBytes("WAVEfmt ")); w.Write(16);
+        w.Write((short)1); w.Write((short)1); w.Write(MicRecorder.Rate); w.Write(MicRecorder.BytesPerSec);
+        w.Write((short)2); w.Write((short)16);
+        w.Write(Encoding.ASCII.GetBytes("data")); w.Write(count);
+        w.Write(pcm, at, count);
+        w.Flush();
+        return ms.ToArray();
+    }
+
+    // Uploads one WAV and returns its text; throws with a readable reason.
+    static string Send(byte[] wav)
+    {
+        try { ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12; } catch { }
+        string mark = "----devlauncher" + Guid.NewGuid().ToString("N");
+        byte[] head = Encoding.UTF8.GetBytes(
+            "--" + mark + "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n" + Model + "\r\n"
+            + "--" + mark + "\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n"
+            + "--" + mark + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\n"
+            + "Content-Type: audio/wav\r\n\r\n");
+        byte[] tail = Encoding.UTF8.GetBytes("\r\n--" + mark + "--\r\n");
+        var req = (HttpWebRequest)WebRequest.Create(Url);
+        req.Method = "POST";
+        req.Headers["Authorization"] = "Bearer " + ApiKey;
+        req.ContentType = "multipart/form-data; boundary=" + mark;
+        req.ContentLength = head.Length + wav.Length + tail.Length;
+        req.AllowWriteStreamBuffering = false;
+        req.Timeout = req.ReadWriteTimeout = 300000;
+        try
+        {
+            using (var up = req.GetRequestStream())
+            {
+                up.Write(head, 0, head.Length);
+                up.Write(wav, 0, wav.Length);
+                up.Write(tail, 0, tail.Length);
+            }
+            using (var resp = req.GetResponse())
+            using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+            {
+                var o = Json.Deserialize<Dictionary<string, object>>(sr.ReadToEnd());
+                object t;
+                return o != null && o.TryGetValue("text", out t) && t != null ? t.ToString() : "";
+            }
+        }
+        catch (WebException ex)
+        {
+            var hr = ex.Response as HttpWebResponse;
+            if (hr == null) throw new Exception("could not reach OpenAI. Check the internet connection.");
+            int code = (int)hr.StatusCode;
+            hr.Close();
+            // The server's own message can quote part of the key, so it is not shown.
+            throw new Exception(
+                code == 401 ? "OpenAI rejected the key in .env."
+                : code == 429 ? "OpenAI is busy or the account is out of credit."
+                : "OpenAI answered with error " + code + ".");
+        }
+    }
+
+    void SetStatus(string msg, Color c)
+    {
+        if (status.Text != msg) status.Text = msg;
+        if (status.ForeColor != c) status.ForeColor = c;
+    }
+
+    static Button MakeButton(string label, Color back, Point at, Size size)
+    {
+        var b = new Button {
+            Text = label, Location = at, Size = size, ForeColor = Color.White, BackColor = back,
+            FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand, Font = new Font("Segoe UI Semibold", 9.5F) };
         b.FlatAppearance.BorderSize = 0;
         b.FlatAppearance.MouseOverBackColor = ControlPaint.Light(back, 0.25f);
         return b;

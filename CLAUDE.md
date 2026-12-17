@@ -11,7 +11,7 @@ a prompt telling it to auto-start the app. The launch dialog can also start Code
 | `DevLauncher.cs` | Source for the exe. UI + tile launch logic. Also two helper modes: `--send-ctrl-c <pid>` (Stop button) and `--open-session ...` (scripted session requests, see below). |
 | `apps.txt` | **Prompt overrides only** (no longer the tile list). Every folder under `C:\Dev` gets a tile automatically; an entry here (matched by path) overrides that tile's display name and initial prompt. Folders without an entry use the folder name + a generic default prompt. |
 | `%APPDATA%\DevLauncher\` | **Per-user settings and caches, outside the repo** (see "Where settings live"): `accounts.txt`, `favorites.txt`, `recent.txt`, `view.txt`, the model lists, and the Logic Apps / Token Manager / Databricks caches and audit log. |
-| `.env` | **Local config & secrets — git-ignored, stays next to the exe.** `KEY=VALUE` lines read by the `Env` class (`.env` next to the exe, loaded once, lazily). Holds the Logic Apps repo path + Azure ids (subscription/resource group/site/location), the Key Vault name, and the Databricks workspace host + token (`DATABRICKS_HOST`, `DATABRICKS_TOKEN`) for the 🧱 Secrets browser. Missing file/key falls back to a literal in code, so the app still runs without it. Copy `.env.example` → `.env` and fill in. |
+| `.env` | **Local config & secrets — git-ignored, stays next to the exe.** `KEY=VALUE` lines read by the `Env` class (`.env` next to the exe, loaded once, lazily). Holds the Logic Apps repo path + Azure ids (subscription/resource group/site/location), the Key Vault name, and the Databricks workspace host + token (`DATABRICKS_HOST`, `DATABRICKS_TOKEN`) for the 🧱 Secrets browser, and the OpenAI key (`OPENAI_API_KEY`) for 🎤 TALK in the launch dialog. Missing file/key falls back to a literal in code, so the app still runs without it. Copy `.env.example` → `.env` and fill in. |
 | `.env.example` | Committed template for `.env` with placeholder values. |
 | `DevLauncher.ico` | App icon (blue rounded tile + ⚡). Embedded in the exe and used by the shortcuts. |
 | `AppLauncher.ps1` | **Legacy / unused.** The original PowerShell+WPF version. The exe no longer reads it. Kept for reference; safe to delete. |
@@ -92,6 +92,7 @@ The ✎ button on tiles/pills opens a launch dialog with these fields:
   has its OWN plugin install; a new account needs `$env:CLAUDE_CONFIG_DIR=<dir>; claude plugin install egm@egm`. For tier-3 (oversize) prompts, `Launch()`
   keeps the leading `/loop Nm` and `/egm:egm-brainstorm` on the command line and only moves the
   body to the file, so the skill still starts.
+- **🎤 TALK** - speak the prompt instead of typing it; see "Talk instead of type" below.
 - **Prompt (multiline)** — empty falls back to the project's default prompt,
   so the dialog can be used just to pick a model or rename the tab.
 - **Run board agent loop (checkbox, default OFF, Claude and Codex)** - see "Board agent loop" below.
@@ -210,7 +211,8 @@ the `DEVLAUNCHER_SETTINGS_DIR` environment variable, for tests). The repo holds 
   `recent.txt` (launch times), `view.txt` (tiles/rows), `codex-models.json`,
   `claude-models.json`, `claudeba-models.json` (last successful model refresh),
   `logic-apps.txt`, `logic-apps-consumption.txt`, `secrets.txt`, `databricks-secrets.txt`,
-  `databricks-secrets-audit.log`. All formats are unchanged.
+  `databricks-secrets-audit.log`. All formats are unchanged. Also `transcriber-mic.txt` (new,
+  never lived next to the exe).
 - **Migration:** at startup `Settings.MigrateAll()` copies any of those files that still sit
   next to the exe into the settings folder if it has none yet. It copies, never moves.
 - **Kept in the repo:** `apps.txt` (prompt overrides; it is launcher configuration that is
@@ -385,6 +387,31 @@ workspace**; single-clicking (or Enter/▶ GET on) an entry fetches that secret'
   ACTION`) to `databricks-secrets-audit.log`, best-effort (never blocks the op).
 - **Config is `.env`-only** — empty fallbacks in code, so a missing host/token
   shows a "configure .env" status and disables the buttons rather than leaking.
+
+## Talk instead of type (🎤 TALK in the launch dialog, 2026-12-17)
+`DictationBar`, directly above the prompt box in the launch dialog (✎). **TALK** starts, **STOP**
+ends and sends the audio to OpenAI; the words are inserted in the prompt at the cursor. Riley
+asked for it here and not as a separate window (2026-12-17).
+- **Config (`.env`)**: `OPENAI_API_KEY` (copied from `aithena-llm/.env`), optional
+  `OPENAI_TRANSCRIBE_MODEL` (default `whisper-1`).
+- **Capture** (`MicRecorder`): Windows `waveIn` API by P/Invoke, 16 kHz mono 16-bit, 40 ms buffers
+  on a background thread. No extra DLLs. The microphone choice is kept in `transcriber-mic.txt`
+  in the settings folder (empty = Windows default).
+- **Sound wave** (`WaveView`): one bar per 40 ms buffer, height = loudness in decibels
+  (-55 dB to -8 dB). Status says "I can hear you", "quiet right now", or after 3 s with no
+  sound, "I can't hear anything".
+- **START while talking** finishes the text first and then launches (`FinishThen`); if no words
+  arrive it does not launch. Closing with an unfinished recording asks first.
+- **Silence is never sent** (under 0.2 s in total above `HeardLevel`): Whisper invents sentences
+  from silence.
+- **Long recordings** are cut into pieces of at most 10 minutes at the quietest moment (`Cuts`),
+  because the API refuses files over 25 MB. Recording stops by itself at 2 hours.
+- **Failures keep the recording** in memory (`pending`): TALK becomes TRY AGAIN and DISCARD
+  RECORDING appears. Audio is never written to disk.
+- Board mode keeps the bar (for the extra instructions); supervisor mode greys it out.
+- **Testing**: load the exe by reflection, put 16 kHz PCM in `pending` and call `Transcribe()`
+  (`.env` must sit next to the test exe). Use `PrintWindow` for screenshots; `DrawToBitmap`
+  draws dropdowns white.
 
 ## Tiles vs rows (the ▦ / ☰ toggle)
 The header has a view toggle next to search. **Tiles** is the classic grid;

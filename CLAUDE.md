@@ -443,8 +443,8 @@ off. The main window opens at up to 1280×820 (clamped to the working area).
 ## Favorites bar
 Each tile/row has a ★ toggle (in the action button group with ✎ and 📁). Starring
 pins the project as a neon capsule pill on a favorites bar between the header and
-the grid; pills launch on click and are ordered by folder modified date, same as
-the grid. Each pill carries its own ✎ (custom-prompt launch dialog) and 📁
+the grid; pills launch on click and are in **alphabetical order** by name (Riley, 2026-12-20;
+was folder modified date). Each pill carries its own ✎ (custom-prompt launch dialog) and 📁
 (folder viewer) buttons on its right edge.
 Persisted as folder paths in `favorites.txt`; the bar hides when nothing is starred.
 
@@ -452,6 +452,9 @@ Persisted as folder paths in `favorites.txt`; the bar hides when nothing is star
 - The header has a search box (top-right): typing filters tiles by name,
   **Enter launches the top visible match**, **Esc clears**. The ➕ New Project tile
   hides while a search is active.
+- **While searching, starred matches come first** (Riley, 2026-12-20), each group keeping
+  its normal order; Enter therefore launches the top starred match. `ApplyFilter` saves the
+  grid order in `unsearchedOrder` when a search starts and puts it back when the box is cleared.
 - **Tiles = all folders under `C:\Dev`**, ordered by folder `LastWriteTime`
   (most recently modified first). Hidden folders are skipped. `LoadApps()` scans
   the folder on startup — no list to maintain. Every `Launch()` still stamps

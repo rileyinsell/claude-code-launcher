@@ -920,6 +920,7 @@ class LauncherForm : Form
     {
         flow.SuspendLayout();
         flow.Controls.Clear();
+        unsearchedOrder = null;   // old controls are gone
         emptyHint = null;
         colorIndex = 0;
         foreach (var app in allApps)
@@ -1206,6 +1207,7 @@ class LauncherForm : Form
         if (!favorites.Remove(app.Path)) favorites.Add(app.Path);
         SaveFavorites();
         RebuildFavBar();
+        if (searchBox.Text.Trim().Length > 0) ApplyFilter();   // re-sort starred-first
     }
 
     // ---- per-project Claude account, persisted in accounts.txt next to the exe ----
@@ -1310,13 +1312,13 @@ class LauncherForm : Form
     }
 
     // Repopulate the favorites strip: one pill per starred project,
-    // ordered by folder modified date (newest first), same as the grid.
+    // in alphabetical order by name (Riley, 2026-12-20).
     void RebuildFavBar()
     {
         favBar.SuspendLayout();
         favBar.Controls.Clear();
         var favs = allApps.Where(IsFavorite)
-                          .OrderByDescending(a => a.Modified).ToList();
+                          .OrderBy(a => a.Name, StringComparer.OrdinalIgnoreCase).ToList();
         if (favs.Count > 0)
             favBar.Controls.Add(new Label {
                 Text = "◈ PINNED", AutoSize = true, Margin = new Padding(8, 14, 6, 0),
@@ -1669,12 +1671,36 @@ class LauncherForm : Form
     internal static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
     internal const int EM_SETCUEBANNER = 0x1501;   // native textbox placeholder text
 
+    // Grid order from before the current search started; null when not searching.
+    // While searching, starred matches are moved to the front (Riley, 2026-12-20);
+    // clearing the search puts every tile back where it was.
+    List<Control> unsearchedOrder;
+
+    bool IsStarredControl(Control c)
+    {
+        var app = c.Tag as AppEntry;
+        return app != null && IsFavorite(app);
+    }
+
     // Show only tiles whose name contains the query. App tiles carry their
     // AppEntry in Tag; the New Project tile (Tag == null) hides during a search.
     void ApplyFilter()
     {
         string q = searchBox.Text.Trim();
         flow.SuspendLayout();
+        if (q.Length > 0)
+        {
+            if (unsearchedOrder == null) unsearchedOrder = flow.Controls.Cast<Control>().ToList();
+            var ordered = unsearchedOrder.Where(IsStarredControl)
+                .Concat(unsearchedOrder.Where(c => !IsStarredControl(c))).ToList();
+            for (int i = 0; i < ordered.Count; i++) flow.Controls.SetChildIndex(ordered[i], i);
+        }
+        else if (unsearchedOrder != null)
+        {
+            for (int i = 0; i < unsearchedOrder.Count; i++)
+                flow.Controls.SetChildIndex(unsearchedOrder[i], i);
+            unsearchedOrder = null;
+        }
         foreach (Control c in flow.Controls)
         {
             var app = c.Tag as AppEntry;
@@ -1766,7 +1792,14 @@ class LauncherForm : Form
         {
             var app = c.Tag as AppEntry;
             if (app != null && app.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
-            { flow.Controls.SetChildIndex(c, 0); break; }
+            {
+                if (unsearchedOrder != null)
+                {   // mid-search: move it in the saved order, keep starred-first on screen
+                    unsearchedOrder.Remove(c); unsearchedOrder.Insert(0, c); ApplyFilter();
+                }
+                else flow.Controls.SetChildIndex(c, 0);
+                break;
+            }
         }
     }
 

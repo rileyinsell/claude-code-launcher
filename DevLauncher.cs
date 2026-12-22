@@ -2366,8 +2366,8 @@ class LauncherForm : Form
             showModels();
 
             var promptLabel = SectionLabel("INITIAL PROMPT", 24, 360);
-            var box = new TextBox {
-                Location = new Point(24, 464), Size = new Size(592, 186),
+            var box = new PromptBox {
+                Name = "prompt", Location = new Point(24, 464), Size = new Size(592, 186),
                 Multiline = true, AcceptsReturn = true, WordWrap = true,
                 ScrollBars = ScrollBars.Vertical,
                 // 0 = no length cap (a multiline TextBox otherwise defaults to 32767
@@ -2381,8 +2381,9 @@ class LauncherForm : Form
             // 🎤 Talk instead of type: the words land in the prompt box at the cursor.
             var talk = new DictationBar(box, new Point(24, 380)) { Name = "talk" };
 
+            const string plainHint = "Drag files in or paste a screenshot (Ctrl+V). Leave empty for this project's default prompt.";
             var hint = new Label {
-                Text = "Leave the prompt empty to launch with this project's default prompt.",
+                Text = plainHint,
                 ForeColor = ColorTranslator.FromHtml("#64748B"),
                 Font = new Font("Segoe UI", 8.5F), AutoSize = true,
                 Location = new Point(24, 658), BackColor = Color.Transparent };
@@ -2455,7 +2456,7 @@ class LauncherForm : Form
                                  + "(docs/process/kickoff-" + (codex ? "codex" : "claude") + ".md), "
                                  + (continuousRadio.Checked ? "card after card until none is left. " : "one card, then it stops. ")
                                  + "Type extra instructions above, for example which areas to skip."
-                               : "Leave the prompt empty to launch with this project's default prompt.";
+                               : plainHint;
                 supRunning.Visible = stopSup.Visible = false;   // supervisor-only controls
             };
             agentLoopCheck.CheckedChanged += (s, e) => applyLoopState();
@@ -2617,9 +2618,6 @@ class LauncherForm : Form
         return sb.ToString();
     }
 
-    // The prompt is the ONLY field passed to claude.exe as a native argument, so it needs
-    // BOTH layers: native-arg escaping (for claude.exe) then single-quote escaping (for the
-    // PowerShell -EncodedCommand script that wraps it).
     // A title or folder for wt.exe: argv-escaped, and `;` escaped as `\;` because Windows
     // Terminal splits its own command line on `;` (even inside quotes) into separate
     // commands. Checked against wt 1.25: --title "semi\; test" shows "semi; test".
@@ -2628,10 +2626,11 @@ class LauncherForm : Form
         return WinArgInner(s).Replace(";", "\\;");
     }
 
-    static string PsPromptArg(string s)
+    // A PowerShell single-quoted literal that keeps the text exactly as it is. PowerShell
+    // treats the curly singles as delimiters too, and doubling any of them escapes it.
+    static string PsLiteral(string s)
     {
-        if (s == null) return "";
-        return WinArgInner(NormalizeQuotes(s)).Replace("'", "''");
+        return "'" + Regex.Replace(s, "['\u2018-\u201B]", "$0$0") + "'";
     }
 
     // Windows command lines cap out around 32K chars. A big pasted prompt, encoded
@@ -2682,8 +2681,10 @@ class LauncherForm : Form
         // file holding the WinArgInner-escaped text: PowerShell passes a variable
         // to a native exe without escaping embedded double quotes, so the argv
         // escaping must already be baked into the text — the exact same trick as
-        // PsPromptArg, just without the single-quote layer (no PS literal involved).
-        string raw = NormalizeQuotes(a.Prompt ?? "");
+        // the inline path, just without PsLiteral (no PS literal involved).
+        // Curly quotes are kept (and doubled below, see PsLiteral), not turned into ASCII:
+        // a dropped file can have one in its name, and the path must stay exact.
+        string raw = a.Prompt ?? "";
         string escaped = WinArgInner(raw);
         string promptExpr = null, readCmd = "";
 
@@ -2730,7 +2731,7 @@ class LauncherForm : Form
             }
             catch { promptExpr = null; }   // temp write failed -> fall back to inline
         }
-        if (promptExpr == null) promptExpr = "'" + escaped.Replace("'", "''") + "'";
+        if (promptExpr == null) promptExpr = PsLiteral(escaped);
 
         // If the launcher itself was started from inside a Claude Code session (or
         // any process that was), the new tab inherits that session's environment:
@@ -5546,6 +5547,100 @@ class WaveView : Control
     }
 }
 
+// The launch dialog's prompt box. Files dragged in (or copied in Explorer and pasted) become
+// their full paths; a pasted picture is saved as a PNG in the settings folder and its path
+// goes in the text, so the session can open it. Ordinary text pastes as usual.
+class PromptBox : TextBox
+{
+    const int WM_PASTE = 0x0302;
+
+    public PromptBox() { AllowDrop = true; }
+
+    static string ImageDir { get { return Path.Combine(Settings.Dir, "screenshots"); } }
+
+    protected override void OnDragEnter(DragEventArgs e)
+    {
+        base.OnDragEnter(e);
+        e.Effect = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
+    }
+
+    protected override void OnDragDrop(DragEventArgs e)
+    {
+        base.OnDragDrop(e);
+        var files = e.Data.GetData(DataFormats.FileDrop) as string[];
+        if (files == null || files.Length == 0) return;
+        SelectionStart += SelectionLength;   // a drop never replaces selected text
+        SelectionLength = 0;
+        InsertPaths(files);
+        var f = FindForm();
+        if (f != null) f.Activate();         // the drag left Explorer in front
+        Focus();
+    }
+
+    // Ctrl+V is caught here as well as in WM_PASTE, so it does not depend on how the
+    // native edit control treats a clipboard that has no text in it.
+    protected override bool ProcessCmdKey(ref Message m, Keys keys)
+    {
+        if ((keys == (Keys.Control | Keys.V) || keys == (Keys.Shift | Keys.Insert)) && PasteFilesOrImage()) return true;
+        return base.ProcessCmdKey(ref m, keys);
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WM_PASTE && PasteFilesOrImage()) return;
+        base.WndProc(ref m);
+    }
+
+    // False = nothing special on the clipboard, let the normal text paste run.
+    bool PasteFilesOrImage()
+    {
+        try
+        {
+            var data = Clipboard.GetDataObject();
+            if (data == null) return false;
+            var files = data.GetData(DataFormats.FileDrop) as string[];
+            if (files != null && files.Length > 0) { InsertPaths(files); return true; }
+            // Excel and Word put a picture next to the text they copy; the text is what is meant.
+            if (data.GetDataPresent(DataFormats.UnicodeText) || data.GetDataPresent(DataFormats.Text)) return false;
+            var png = data.GetData("PNG") as MemoryStream;   // exact copy, keeps transparency
+            if (png == null && !data.GetDataPresent(DataFormats.Bitmap)) return false;
+
+            Directory.CreateDirectory(ImageDir);
+            string path = Path.Combine(ImageDir, "screenshot-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + ".png");
+            if (png != null) File.WriteAllBytes(path, png.ToArray());
+            else
+                using (var img = Clipboard.GetImage())
+                {
+                    if (img == null) throw new Exception("Windows did not hand over the picture.");
+                    img.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+                }
+            InsertWords("[Screenshot: " + path + "]");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(FindForm(), "Could not paste that: " + ex.Message, "Paste");
+            return true;
+        }
+    }
+
+    void InsertPaths(string[] paths)
+    {
+        InsertWords(string.Join("\n", paths.Select(p => p.Contains(" ") ? "\"" + p + "\"" : p).ToArray()));
+    }
+
+    // Types the text at the cursor (or over the selection), with a space where it would
+    // otherwise run into the words around it.
+    public void InsertWords(string words)
+    {
+        string all = Text;
+        int from = SelectionStart, to = from + SelectionLength;
+        if (from > 0 && !char.IsWhiteSpace(all[from - 1])) words = " " + words;
+        if (to < all.Length && !char.IsWhiteSpace(all[to])) words += " ";
+        SelectedText = words.Replace("\r\n", "\n").Replace("\n", Environment.NewLine);
+    }
+}
+
 // The 🎤 talk bar above the prompt box in the launch dialog: press TALK, speak, press
 // STOP, and the words are typed into the prompt at the cursor. The sound wave shows the
 // microphone is really hearing you. Audio stays in memory and goes only to OpenAI's
@@ -5567,7 +5662,7 @@ class DictationBar : Panel
         StopBack = ColorTranslator.FromHtml("#DC2626"), RetryBack = ColorTranslator.FromHtml("#B45309"),
         BusyBack = ColorTranslator.FromHtml("#334155");
 
-    readonly TextBox target;
+    readonly PromptBox target;
     readonly Button talkBtn, discardBtn;
     readonly WaveView wave;
     readonly Label status;
@@ -5587,7 +5682,7 @@ class DictationBar : Panel
     // True when the last attempt failed and is waiting for TRY AGAIN or DISCARD.
     public bool Failed { get { return pending != null && !busy; } }
 
-    public DictationBar(TextBox target, Point at)
+    public DictationBar(PromptBox target, Point at)
     {
         this.target = target;
         Location = at; Size = new Size(592, 78);
@@ -5786,21 +5881,10 @@ class DictationBar : Panel
         ShowState();
         if (err != null) { SetStatus("Did not work: " + err + " Your recording is kept.", Red); return; }
         if (result.Length == 0) { SetStatus("No words were recognized.", Amber); return; }
-        Insert(result);
+        target.InsertWords(result);
         SetStatus("Done. Your words are in the prompt. Press Talk to add more.", Green);
         if (talkBtn.Focused) target.Focus();
         if (then != null) then();
-    }
-
-    // Types the text at the cursor (or over the selection), with a space where it would
-    // otherwise run into the words around it.
-    void Insert(string words)
-    {
-        string all = target.Text;
-        int from = target.SelectionStart, to = from + target.SelectionLength;
-        if (from > 0 && !char.IsWhiteSpace(all[from - 1])) words = " " + words;
-        if (to < all.Length && !char.IsWhiteSpace(all[to])) words += " ";
-        target.SelectedText = words.Replace("\r\n", "\n").Replace("\n", Environment.NewLine);
     }
 
     // Byte offsets to cut at: long recordings are split at the quietest moment in the

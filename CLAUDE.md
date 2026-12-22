@@ -93,6 +93,8 @@ The ✎ button on tiles/pills opens a launch dialog with these fields:
   keeps the leading `/loop Nm` and `/egm:egm-brainstorm` on the command line and only moves the
   body to the file, so the skill still starts.
 - **🎤 TALK** - speak the prompt instead of typing it; see "Talk instead of type" below.
+- **Files and screenshots** - drag files into the prompt box, or paste a screenshot with
+  Ctrl+V; see "Files and screenshots in the prompt" below.
 - **Prompt (multiline)** — empty falls back to the project's default prompt,
   so the dialog can be used just to pick a model or rename the tab.
 - **Run board agent loop (checkbox, default OFF, Claude and Codex)** - see "Board agent loop" below.
@@ -413,6 +415,22 @@ asked for it here and not as a separate window (2026-12-17).
   (`.env` must sit next to the test exe). Use `PrintWindow` for screenshots; `DrawToBitmap`
   draws dropdowns white.
 
+## Files and screenshots in the prompt (`PromptBox`, 2026-12-22)
+The launch dialog's prompt box is a `PromptBox` (a `TextBox` subclass).
+- **Drag in files or folders** (or copy them in Explorer and Ctrl+V): their full paths are
+  inserted at the cursor, one per line, in double quotes when they contain a space. A drop never
+  replaces selected text.
+- **Paste a picture** (Ctrl+V, Shift+Insert): saved as `screenshot-<date>-<time>.png` in
+  `%APPDATA%\DevLauncher\screenshots\`, and `[Screenshot: <path>]` goes in the text. The session
+  opens the file from that path. Right-click > Paste is greyed out by Windows when the clipboard
+  holds only a picture. Nothing deletes these files automatically (a resumed session may need them).
+- **Text wins** when the clipboard has both text and a picture (Excel, Word).
+- Works for Claude and Codex, and in board mode's extra instructions; off in supervisor mode.
+- `Launch()` no longer turns curly quotes in the prompt into ASCII, because that broke the path
+  of a file with a curly apostrophe in its name. `PsLiteral` doubles them instead.
+- Testing the clipboard: wait about 500 ms after setting it. Windows locks it briefly, and an
+  immediate WM_PASTE comes back empty even in a plain `TextBox`.
+
 ## Tiles vs rows (the ▦ / ☰ toggle)
 The header has a view toggle next to search. **Tiles** is the classic grid;
 **rows** renders each project as a full-width line (name · path · modified date
@@ -492,15 +510,16 @@ Build target is .NET Framework `csc` (always present on Windows). `winexe` = no 
   1. *Curly "smart" quotes (PowerShell layer).* PowerShell treats the Unicode curly single-quotes
      (U+2018/2019/201A/201B) as string delimiters too — not just ASCII `'`. A curly apostrophe
      ("I've", "don't") closed the `claude -- '...'` string early and the rest got parsed as
-     PowerShell code (`ampersand not allowed` / `missing terminator`). `NormalizeQuotes()` maps the
-     curly singles to ASCII `'` BEFORE doubling. Used for name/path/prompt.
+     PowerShell code (`ampersand not allowed` / `missing terminator`). For name/path,
+     `NormalizeQuotes()` maps the curly singles to ASCII `'` BEFORE doubling. For the prompt,
+     `PsLiteral()` doubles each one as it is, so the text (and any file path in it) stays exact.
   2. *Double-quote stripping (native-arg layer).* Windows PowerShell 5.1 wraps a native-command arg
      with spaces in `"..."` but does NOT escape the arg's own `"`, so a JSON/quoted prompt loses its
      quotes and then word-splits on the now-unquoted spaces — `claude` receives only the first chunk
      and the prompt looks "cut off" (e.g. `{ objection: Already`). `WinArgInner()` applies the
      standard `CommandLineToArgvW` escaping (`"` -> `\"`, backslash-run doubling). Only the **prompt**
      needs this (it's the only field passed to `claude.exe` as an argv element); name/path are
-     consumed by PowerShell itself. So: prompt = `PsPromptArg` (both layers), name/path =
+     consumed by PowerShell itself. So: prompt = `WinArgInner` then `PsLiteral` (both layers), name/path =
      `PsSingleQuote` (curly + `'`->`''` only). Don't collapse these back to a bare
      `.Replace("'", "''")`.
 - **Launching the launcher from inside a Claude Code session used to taint every tab.**

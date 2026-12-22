@@ -81,6 +81,11 @@ The ✎ button on tiles/pills opens a launch dialog with these fields:
 - **Approve and Deploy PR (checkbox, default OFF)** — reveals a PR URL field and
   prepends an instruction to approve that pull request, deploy it end to end,
   and verify the deployment succeeds.
+- **Review PR (checkbox, default OFF, 2026-12-22)** - uses the same PR URL field and prepends
+  `ReviewPrPreamble`: review the change, approve it or request changes on GitHub, then Slack DM
+  the PR's author with the verdict. No merge, deploy or code edits; if the author's Slack profile
+  is uncertain the session asks instead of guessing. Ticking it clears Approve and Deploy PR, and
+  the reverse. With an empty prompt box the default prompt is not sent.
 - **Elephant Goldfish brainstorm (checkbox, default OFF)** - starts the session inside the
   Elephant Goldfish Model brainstorm skill (egm plugin) by sending
   `/egm:egm-brainstorm <everything else>` as the opening message. The skill is
@@ -105,7 +110,7 @@ For projects with `script\supervisor.mjs` (the project's own long-running workfl
 cura is getting one). The **Start agent supervisor** checkbox in the launch dialog (under
 "Run board agent loop") is greyed out with the tooltip "This project has no agent supervisor"
 otherwise. Checked, it shows **Claude / Codex / Both** (default Both) and greys out every other
-option (provider, model, Refresh, loop, goal, CLAUDE.md, Simple com, Handoff, Approve PR,
+option (provider, model, Refresh, loop, goal, CLAUDE.md, Simple com, Handoff, Approve PR, Review PR,
 Elephant Goldfish, board loop, prompt), because the supervisor picks its own models, prompts
 and roles. Only Tab name still applies.
 - **Start** (`LaunchSupervisor`) runs `node script/supervisor.mjs --agent claude|codex|both`
@@ -169,7 +174,7 @@ if (r.status !== 0) throw new Error(`launcher refused: ${r.stdout.trim()}`);
 
 ## Launch details added 2026-12-12
 - Board mode greys out the prompt add-ons (Loop, Elephant Goldfish, Read CLAUDE.md, Simple com,
-  Handoff, Approve PR) and a greyed option never applies, even if it was ticked before board
+  Handoff, Approve PR, Review PR) and a greyed option never applies, even if it was ticked before board
   mode was switched on (fixed 2026-12-12; earlier builds still applied them). Codex goal mode is
   ticked for board mode and the earlier tick comes back when board mode is switched off.
 - A tab title or folder containing `;` is escaped as `\;` for `wt.exe` (`WtArg`): Windows
@@ -188,7 +193,7 @@ card, then stop and report" (**One card**) or "until there is nothing left you c
 (**Continuous**). The prompt box stays enabled as **EXTRA INSTRUCTIONS (OPTIONAL)** and is
 appended as "Extra instructions from Riley for this session: ...". The model picker stays
 enabled. Codex gets goal mode ticked automatically. The prompt add-ons (Loop, Elephant
-Goldfish, Read CLAUDE.md, Simple com, Handoff, Approve PR) are greyed out and do NOT apply
+Goldfish, Read CLAUDE.md, Simple com, Handoff, Approve PR, Review PR) are greyed out and do NOT apply
 (Riley, 2026-12-12: the kickoff prompt carries its own instructions). Default tab title
 "<project> board <agent>". A missing or unreadable kickoff file shows a message box.
 The earlier headless runner (`script/agent-loop.mjs` in a tab, `LaunchAgentLoop`) was

@@ -41,6 +41,7 @@ class LaunchOptions
     public bool ReadClaudeMd;
     public bool Handoff;
     public bool ApproveDeployPr;
+    public bool ReviewPr;                // review a PR, approve or request changes, Slack its author
     public bool SimpleComm;
     public bool EgmBrainstorm;
     public bool CodexGoal;
@@ -1838,7 +1839,9 @@ class LauncherForm : Form
             if (opts.Provider == "Codex") opts.CodexGoal = true;
             if (opts.TabTitle.Length == 0) opts.TabTitle = app.Name + " board " + agent;
         }
-        string prompt = opts.Prompt.Length > 0 ? opts.Prompt : app.Prompt;
+        // A review with an empty box is only the review, not the default "start the app" prompt.
+        string prompt = opts.Prompt.Length > 0 ? opts.Prompt
+            : opts.ReviewPr ? "Do the pull request review described above." : app.Prompt;
 
         // Lead-ins are prepended to the prompt TEXT (last one added ends up first),
         // and the /loop prefix goes in FRONT of everything — claude only parses a
@@ -1867,6 +1870,10 @@ class LauncherForm : Form
             prompt = "Approve the pull request" + target
                 + " and get it deployed from end to end. Verify the deployment is successful. " + prompt;
         }
+        if (opts.ReviewPr)
+            prompt = ReviewPrPreamble.Replace("{{PR}}", opts.PrUrl.Length > 0
+                ? "the pull request at " + opts.PrUrl
+                : "the pull request described below (if it is not clear which one, ask me first)") + prompt;
         // Skip the CLAUDE.md prepend if the prompt already mentions CLAUDE.md (the
         // default prompts do) so it doesn't stutter.
         if (opts.ReadClaudeMd
@@ -2025,6 +2032,20 @@ class LauncherForm : Form
         "for this session. Capture the requested outcome and its completion criteria from " +
         "the instructions below. If goal creation fails, stop and report the problem. " +
         "Once the goal is active, carry out the instructions and verify completion.\n\n";
+
+    // "Review PR" toggle: a real review, a verdict on GitHub, then a Slack DM to the author.
+    const string ReviewPrPreamble =
+        "Review {{PR}}. Read the full change and the code around it, check that it does what it " +
+        "says, and look for bugs, security problems, missing tests and failing checks. Do not merge, " +
+        "deploy or change the code. If there are no issues that need fixing, approve the pull request " +
+        "on GitHub. If there are, request changes on GitHub and list each issue with where it is and " +
+        "what needs to change. If GitHub refuses the review (for example because this account opened " +
+        "the pull request), tell me and never say it was approved. Then send a Slack direct message to " +
+        "the person who opened the pull request, with the link: either that it was approved, or what " +
+        "was found and what needs to be changed. Find them from the pull request's author and confirm " +
+        "the Slack profile is the same person; if you are not sure, or Slack is not available, do not " +
+        "guess: give me the message and ask who it goes to. You have my permission to post the " +
+        "GitHub review and send that one Slack message. Finish by telling me the verdict and what was sent. ";
 
     // Slash command for the Elephant Goldfish Model brainstorm skill (egm plugin).
     const string EgmBrainstormCmd = "/egm:egm-brainstorm";
@@ -2208,6 +2229,12 @@ class LauncherForm : Form
                 ForeColor = fieldFore, BackColor = Color.Transparent,
                 Font = new Font("Segoe UI", 9.5F), Cursor = Cursors.Hand };
 
+            var reviewPrCheck = new CheckBox {
+                Name = "reviewPr", Text = "Review PR", AutoSize = true, Checked = false,
+                Location = new Point(452, 224),
+                ForeColor = fieldFore, BackColor = Color.Transparent,
+                Font = new Font("Segoe UI", 9.5F), Cursor = Cursors.Hand };
+
             // Elephant Goldfish Model brainstorm - starts the session inside the
             // /egm:egm-brainstorm skill with the prompt as its idea. Claude only.
             var egmCheck = new CheckBox {
@@ -2227,11 +2254,15 @@ class LauncherForm : Form
             prUrlBox.HandleCreated += (s, e) =>
                 SendMessage(prUrlBox.Handle, EM_SETCUEBANNER, (IntPtr)1,
                     "https://github.com/owner/repo/pull/123");
-            approveDeployCheck.CheckedChanged += (s, e) => {
-                prUrlLabel.Visible = approveDeployCheck.Checked;
-                prUrlBox.Visible = approveDeployCheck.Checked;
-                if (approveDeployCheck.Checked) prUrlBox.Focus();
+            // Both PR options share the PR URL field. They contradict each other (review only
+            // versus approve and deploy), so ticking one clears the other.
+            Action<CheckBox, CheckBox> prToggled = (me, other) => {
+                if (me.Checked) other.Checked = false;
+                prUrlLabel.Visible = prUrlBox.Visible = me.Checked || other.Checked;
+                if (me.Checked) prUrlBox.Focus();
             };
+            approveDeployCheck.CheckedChanged += (s, e) => prToggled(approveDeployCheck, reviewPrCheck);
+            reviewPrCheck.CheckedChanged += (s, e) => prToggled(reviewPrCheck, approveDeployCheck);
 
             // Board mode: an interactive session given the project's board kickoff prompt
             // (docs/process/kickoff-claude.md / kickoff-codex.md). Only offered when the
@@ -2407,7 +2438,7 @@ class LauncherForm : Form
                     providerBox.Enabled = modelBox.Enabled = refreshButton.Enabled = false;
                     catalogStatus.Text = "Models are chosen by the supervisor.";
                     loopCheck.Enabled = loopBox.Enabled = goalCheck.Enabled = egmCheck.Enabled = false;
-                    claudeMdCheck.Enabled = simpleCheck.Enabled = handoffCheck.Enabled = approveDeployCheck.Enabled = false;
+                    claudeMdCheck.Enabled = simpleCheck.Enabled = handoffCheck.Enabled = approveDeployCheck.Enabled = reviewPrCheck.Enabled = false;
                     prUrlBox.Enabled = false;
                     prUrlLabel.Visible = prUrlBox.Visible = false;
                     box.Enabled = promptLabel.Enabled = false;
@@ -2439,13 +2470,13 @@ class LauncherForm : Form
                 oneCardRadio.Visible = continuousRadio.Visible = loopNote.Visible = on;
                 box.Enabled = promptLabel.Enabled = talk.Enabled = true;
                 promptLabel.Text = on ? "EXTRA INSTRUCTIONS (OPTIONAL)" : "INITIAL PROMPT";
-                handoffCheck.Enabled = approveDeployCheck.Enabled = !on;
+                handoffCheck.Enabled = approveDeployCheck.Enabled = reviewPrCheck.Enabled = !on;
                 // Board mode ticks goal mode for Codex; give back the earlier tick when it ends.
                 if (on && codex && !goalForced) { goalBefore = goalCheck.Checked; goalForced = true; goalCheck.Checked = true; }
                 else if (!(on && codex) && goalForced) { goalForced = false; goalCheck.Checked = goalBefore; }
                 goalCheck.Enabled = !on;
                 prUrlBox.Enabled = !on;
-                prUrlLabel.Visible = prUrlBox.Visible = !on && approveDeployCheck.Checked;
+                prUrlLabel.Visible = prUrlBox.Visible = !on && (approveDeployCheck.Checked || reviewPrCheck.Checked);
                 loopCheck.Enabled = claudeMdCheck.Enabled = simpleCheck.Enabled = !on;
                 loopBox.Enabled = !on && !codex && loopCheck.Checked;
                 egmCheck.Enabled = !on && !codex;
@@ -2514,6 +2545,7 @@ class LauncherForm : Form
             dlg.Controls.Add(simpleCheck);
             dlg.Controls.Add(handoffCheck);
             dlg.Controls.Add(approveDeployCheck);
+            dlg.Controls.Add(reviewPrCheck);
             dlg.Controls.Add(egmCheck);
             dlg.Controls.Add(agentLoopPanel);
             dlg.Controls.Add(supPanel);
@@ -2566,6 +2598,7 @@ class LauncherForm : Form
                 ReadClaudeMd = claudeMdCheck.Enabled && claudeMdCheck.Checked,
                 Handoff = handoffCheck.Enabled && handoffCheck.Checked,
                 ApproveDeployPr = approveDeployCheck.Enabled && approveDeployCheck.Checked,
+                ReviewPr = reviewPrCheck.Enabled && reviewPrCheck.Checked,
                 SimpleComm = simpleCheck.Enabled && simpleCheck.Checked,
                 CodexGoal = pickedCodex && goalCheck.Checked,
                 EgmBrainstorm = !pickedCodex && egmCheck.Enabled && egmCheck.Checked,

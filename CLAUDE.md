@@ -538,7 +538,7 @@ Build target is .NET Framework `csc` (always present on Windows). `winexe` = no 
      `%TEMP%\DevLauncher\prompt-<guid>.txt`; the tab reads it into `$__p`, deletes it, and
      runs `claude -- $__p`. The file holds the `WinArgInner`-escaped text (NOT the raw
      prompt): PowerShell passes a variable to a native exe without escaping embedded `"`, so
-     the argv escaping must already be baked in — same trick as `PsPromptArg`, minus the
+     the argv escaping must already be baked in — same trick as the inline path, minus the
      single-quote layer. **This only shrinks the OUTER command** — the prompt still lands on
      `claude.exe`'s own command line, so it can't fix tier 3.
   3. **Too large for claude.exe's own argv** (escaped > `CmdLinePromptMax`): otherwise the
